@@ -1,4 +1,5 @@
 #pragma once
+#ifdef _WIN32
 #include <windows.h>
 #include <mutex>
 
@@ -37,3 +38,13 @@ inline void stop_child_processes() {
     if (children_job) TerminateJobObject(children_job, 0);
 }
 }
+#else
+// Linux: owned children are tracked by wsm-core (the Windows job object's counterpart). They
+// survive a daemon hot-swap; only the user's Quit action (stop_child_processes) ends them.
+#include "wsm/posix_process.hpp"
+
+namespace wsm::runtime {
+inline bool initialize_child_processes() { return true; }
+inline void stop_child_processes() { wsm::core::stop_owned_children(); }
+}
+#endif

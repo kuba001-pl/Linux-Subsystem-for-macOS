@@ -1,4 +1,5 @@
 #pragma once
+#include "wsm/host_os.hpp"
 #include "wsm/paths.hpp"
 #include <cstdint>
 #include <string>
@@ -34,7 +35,7 @@ bool inspect_macos_app(const std::string& path, AppBundleInfo& out, std::string&
 
 class AppRegistry {
 public:
-    explicit AppRegistry(std::string storage_file = wsm::core::resolve_wsm_root() + "\\runtime\\config\\apps.json");
+    explicit AppRegistry(std::string storage_file = wsm::core::resolve_wsm_root() + wsm::host_path("\\runtime\\config\\apps.json"));
 
     bool load();
     bool save() const;

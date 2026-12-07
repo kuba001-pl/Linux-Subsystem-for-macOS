@@ -1,3 +1,4 @@
+#include "wsm/host_os.hpp"
 #include "wsm/child_processes.hpp"
 #include "wsm/runtime_password.hpp"
 #include "wsm/guest_app_path.hpp"
@@ -13,7 +14,7 @@
 namespace wsm::runtime {
 namespace {
 std::string path_for(const std::string& root, const char* name) {
-    return root + "\\runtime\\config\\guest\\" + name;
+    return root + wsm::host_path("\\runtime\\config\\guest\\") + name;
 }
 
 // macOS auto-login expects this obfuscated, padded representation in /etc/kcpassword.

@@ -1,3 +1,4 @@
+#include "wsm/host_os.hpp"
 #include "wsm/updater.hpp"
 #include "wsm/version.hpp"
 
@@ -210,8 +211,8 @@ int compare_versions(const std::string& a, const std::string& b) {
 Updater::Updater(std::string wsm_root) : root_(std::move(wsm_root)) {
     st_.current = kWsmVersion;
     std::error_code ec;
-    st_.automatic = fs::exists(root_ + "\\runtime\\config\\auto-update", ec);
-    std::ifstream last(root_ + "\\runtime\\config\\update-checked");
+    st_.automatic = fs::exists(root_ + wsm::host_path("\\runtime\\config\\auto-update"), ec);
+    std::ifstream last(root_ + wsm::host_path("\\runtime\\config\\update-checked"));
     last >> st_.checked_at;
 }
 
@@ -237,8 +238,8 @@ std::string Updater::state_json() const {
 
 void Updater::set_automatic(bool on) {
     std::error_code ec;
-    const std::string marker = root_ + "\\runtime\\config\\auto-update";
-    if (on) { fs::create_directories(root_ + "\\runtime\\config", ec); std::ofstream(marker) << "on\n"; }
+    const std::string marker = root_ + wsm::host_path("\\runtime\\config\\auto-update");
+    if (on) { fs::create_directories(root_ + wsm::host_path("\\runtime\\config"), ec); std::ofstream(marker) << "on\n"; }
     else fs::remove(marker, ec);
     std::lock_guard<std::mutex> l(mu_);
     st_.automatic = on;
@@ -267,7 +268,7 @@ void Updater::check_now() {
     }
     next.checking = false;
     next.checked_at = unix_now();
-    std::ofstream(root_ + "\\runtime\\config\\update-checked") << next.checked_at << "\n";
+    std::ofstream(root_ + wsm::host_path("\\runtime\\config\\update-checked")) << next.checked_at << "\n";
     if (!got) {
         next.error = error;
     } else {

@@ -1,4 +1,5 @@
 #pragma once
+#ifdef _WIN32
 #include <windows.h>
 #include <filesystem>
 #include <string>
@@ -48,3 +49,27 @@ inline const char* ssh_tools_missing_message() {
     return "OpenSSH tools (ssh, scp and ssh-keygen) were not found. WSM checks Windows System32/OpenSSH, Program Files/OpenSSH and PATH. Install Windows' OpenSSH Client or add a complete OpenSSH installation to PATH, then try again. Your macOS disk is kept.";
 }
 }
+#else
+#include "wsm/paths.hpp"
+#include <filesystem>
+#include <string>
+#include <vector>
+
+namespace wsm::runtime {
+inline std::filesystem::path find_ssh_tool(const std::string& name, const std::vector<std::filesystem::path>& = {}) {
+    if (name != "ssh" && name != "scp" && name != "ssh-keygen") return {};
+    return wsm::core::find_executable_in_path(name);
+}
+inline std::string ssh_tool_command(const std::string& name) {
+    return "\"" + find_ssh_tool(name).string() + "\"";
+}
+inline bool ssh_tools_available() {
+    for (auto name : {"ssh", "scp", "ssh-keygen"}) if (find_ssh_tool(name).empty()) return false;
+    return true;
+}
+inline const char* ssh_tools_missing_message() {
+    return "OpenSSH tools (ssh, scp and ssh-keygen) were not found in PATH. Install your distribution's OpenSSH "
+           "client (openssh on Arch and Fedora, openssh-client on Debian and Ubuntu), then try again. Your macOS disk is kept.";
+}
+}
+#endif

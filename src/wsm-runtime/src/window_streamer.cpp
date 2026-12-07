@@ -1,3 +1,4 @@
+#include "wsm/host_os.hpp"
 #include "wsm/child_processes.hpp"
 #include "wsm/window_streamer.hpp"
 #include "wsm/setup_assistant.hpp"
@@ -251,7 +252,7 @@ WindowStreamer::WindowStreamer(compositor::RootlessCompositor& compositor, std::
     // holding the runtime, so frame captures don't compete with macOS's own disk reads.
     char tmp[MAX_PATH] = {};
     DWORD n = GetTempPathA(MAX_PATH, tmp);
-    ppm_path_ = (n > 0 && n < MAX_PATH ? std::string(tmp) : root_ + "\\cache\\tmp\\") + "wsm_stream_frame.ppm";
+    ppm_path_ = (n > 0 && n < MAX_PATH ? std::string(tmp) : root_ + wsm::host_path("\\cache\\tmp\\")) + "wsm_stream_frame.ppm";
 }
 
 WindowStreamer::~WindowStreamer() { stop(); }
@@ -430,7 +431,7 @@ bool WindowStreamer::launch_app(const std::string& app, std::string& err) {
 
 void WindowStreamer::remember_recent(const std::string& id) {
     std::lock_guard<std::mutex> lk(recent_mu_);
-    const std::string path = root_ + "\\runtime\\config\\recent-apps.txt";
+    const std::string path = root_ + wsm::host_path("\\runtime\\config\\recent-apps.txt");
     std::vector<std::string> ids{id};
     std::ifstream in(path);
     for (std::string l; std::getline(in, l) && ids.size() < 6;)
@@ -575,16 +576,16 @@ void WindowStreamer::mount_share() {
 void WindowStreamer::fetch_system_icons() {
     namespace fs = std::filesystem;
     std::error_code ec;
-    const std::string dir = root_ + "\\runtime\\apps\\icons\\system";
-    if (fs::exists(dir + "\\complete", ec)) return;
-    if (!copy_to_guest(root_ + "\\src\\wsm-guest\\agent\\wsm-system-icons.sh", "Library/Caches/WSM/wsm-system-icons.sh")) return;
+    const std::string dir = root_ + wsm::host_path("\\runtime\\apps\\icons\\system");
+    if (fs::exists(dir + wsm::host_path("\\complete"), ec)) return;
+    if (!copy_to_guest(root_ + wsm::host_path("\\src\\wsm-guest\\agent\\wsm-system-icons.sh"), "Library/Caches/WSM/wsm-system-icons.sh")) return;
     std::string out;
     if (guest_exec("zsh ~/Library/Caches/WSM/wsm-system-icons.sh ~/Library/Caches/WSM/system-icons.tar", &out, 11 * 60 * 1000) != 0) return;
     int done = 0, total = 0;
     const auto at = out.find("ICONS ");
     if (at == std::string::npos || std::sscanf(out.c_str() + at + 6, "%d %d", &done, &total) < 1 || done <= 0) return;
     fs::create_directories(dir, ec);
-    const std::string tar = dir + "\\system-icons.tar";
+    const std::string tar = dir + wsm::host_path("\\system-icons.tar");
     if (!copy_from_guest("Library/Caches/WSM/system-icons.tar", tar)) return;
     std::wstring cmd = L"C:\\Windows\\System32\\tar.exe -xf \"" + fs::path(tar).wstring() + L"\" -C \"" + fs::path(dir).wstring() + L"\"";
     STARTUPINFOW si{}; si.cb = sizeof(si);
@@ -595,13 +596,13 @@ void WindowStreamer::fetch_system_icons() {
     }
     fs::remove(tar, ec);
     // A few bundles have no identifier; a slow first run that stopped early is retried next start.
-    if (total > 0 && done + 3 >= total) std::ofstream(dir + "\\complete") << done << "\n";
+    if (total > 0 && done + 3 >= total) std::ofstream(dir + wsm::host_path("\\complete")) << done << "\n";
 }
 
 std::string WindowStreamer::check_app(const std::string& bundle_path) {
     // Opened, but no window came (#155): ask macOS why. "CHECK <reason> <detail>", or empty.
     if (bundle_path.empty() || bundle_path.find('\'') != std::string::npos) return {};
-    if (!copy_to_guest(root_ + "\\src\\wsm-guest\\agent\\wsm-app-check.sh", "Library/Caches/WSM/wsm-app-check.sh")) return {};
+    if (!copy_to_guest(root_ + wsm::host_path("\\src\\wsm-guest\\agent\\wsm-app-check.sh"), "Library/Caches/WSM/wsm-app-check.sh")) return {};
     std::string out;
     guest_exec("zsh ~/Library/Caches/WSM/wsm-app-check.sh '" + bundle_path + "'", &out, 30000);
     const auto at = out.find("CHECK ");
@@ -618,7 +619,7 @@ void WindowStreamer::tune_simulators() {
     if (now - sim_tune_ms_.load() < 20000) return;
     sim_tune_ms_.store(now);
     std::thread([this] {
-        if (!copy_to_guest(root_ + "\\src\\wsm-guest\\agent\\wsm-sim-tune.sh", "Library/Caches/WSM/wsm-sim-tune.sh")) return;
+        if (!copy_to_guest(root_ + wsm::host_path("\\src\\wsm-guest\\agent\\wsm-sim-tune.sh"), "Library/Caches/WSM/wsm-sim-tune.sh")) return;
         for (int round = 0; round < 30; ++round) {
             for (int i = 0; i < (round ? 30 : 5) && running_.load(); ++i) Sleep(1000);
             if (!running_.load()) return;
@@ -633,7 +634,7 @@ void WindowStreamer::prewarm_apps() {
     std::vector<std::string> ids;
     {
         std::lock_guard<std::mutex> lk(recent_mu_);
-        std::ifstream in(root_ + "\\runtime\\config\\recent-apps.txt");
+        std::ifstream in(root_ + wsm::host_path("\\runtime\\config\\recent-apps.txt"));
         for (std::string l; std::getline(in, l) && ids.size() < 3;) {
             bool ok = !l.empty() && l.size() < 200;
             for (char c : l) if (!(std::isalnum(static_cast<unsigned char>(c)) || c == '.' || c == '-' || c == '_')) ok = false;
@@ -658,7 +659,7 @@ void WindowStreamer::prewarm_apps() {
 
 void WindowStreamer::start() {
     if (running_.exchange(true)) return;
-    std::filesystem::create_directories(root_ + "\\cache\\tmp");
+    std::filesystem::create_directories(root_ + wsm::host_path("\\cache\\tmp"));
     watch_thread_ = std::thread(&WindowStreamer::watch_loop, this);
     capture_thread_ = std::thread(&WindowStreamer::capture_loop, this);
     menubar_thread_ = std::thread(&WindowStreamer::menubar_loop, this);
@@ -727,8 +728,8 @@ void WindowStreamer::watch_loop() {
         // provisioning owns the runtime; doing so competes with UserAccountUpdater on first sign-in
         // and used to trigger wsmd's idle auto-pause right in the middle of 96% setup.
         std::error_code ec;
-        if (std::filesystem::exists(root_ + "\\runtime\\config\\setup-running", ec) ||
-            !std::filesystem::exists(root_ + "\\runtime\\config\\runtime-ready.json", ec)) {
+        if (std::filesystem::exists(root_ + wsm::host_path("\\runtime\\config\\setup-running"), ec) ||
+            !std::filesystem::exists(root_ + wsm::host_path("\\runtime\\config\\runtime-ready.json"), ec)) {
             Sleep(2000);
             continue;
         }
@@ -740,7 +741,7 @@ void WindowStreamer::watch_loop() {
             uint32_t pid = 0; std::string elapsed;
             if (probe >> pid >> elapsed; pid && account_recovery_due(desktop_elapsed_seconds(elapsed)) && recovered_updater != pid) {
                 recovered_updater = pid;
-                std::ofstream(root_ + "\\logs\\window-stream.log", std::ios::app)
+                std::ofstream(root_ + wsm::host_path("\\logs\\window-stream.log"), std::ios::app)
                     << "Recovering stalled runtime UserAccountUpdater pid " << pid << ", age " << elapsed << "\n";
                 guest_exec(recover_runtime_account_command(pid), nullptr, 15000);
             }
@@ -759,7 +760,7 @@ void WindowStreamer::watch_loop() {
             static const long login_limit = wsm::core::runtime_emulated() ? 600 : 120;
             if (age >= login_limit && (last_login_reboot == 0 || now_ms() - last_login_reboot > 600000)) {
                 last_login_reboot = now_ms();
-                std::ofstream(root_ + "\\logs\\window-stream.log", std::ios::app)
+                std::ofstream(root_ + wsm::host_path("\\logs\\window-stream.log"), std::ios::app)
                     << "Runtime at the login window for " << age << " s: restarting it to log in automatically\n";
                 guest_exec("sync; sudo -n shutdown -r now", nullptr, 15000);
                 Sleep(20000);
@@ -786,7 +787,7 @@ void WindowStreamer::watch_loop() {
             if (!available) {
                 if (WaitForSingleObject(p.process, 10) == WAIT_OBJECT_0) break;
                 if (window_watcher_timed_out(now_ms() - last_output, received_output)) {
-                    std::ofstream(root_ + "\\logs\\window-stream.log", std::ios::app) << "Window reporter stopped responding; reconnecting without restarting macOS\n";
+                    std::ofstream(root_ + wsm::host_path("\\logs\\window-stream.log"), std::ios::app) << "Window reporter stopped responding; reconnecting without restarting macOS\n";
                     break;
                 }
                 continue;
@@ -817,7 +818,7 @@ void WindowStreamer::watch_loop() {
                             if (!running_.load()) return;
                             // scp doesn't create folders, and cache cleanup inside macOS can remove it.
                             quick("mkdir -p ~/Library/Caches/WSM/icons ~/Library/Caches/WSM/inbox", nullptr, 15000);
-                            if (copy_to_guest(root_ + "\\src\\wsm-guest\\agent\\wsm-trim.sh", "Library/Caches/WSM/wsm-trim.sh")) {
+                            if (copy_to_guest(root_ + wsm::host_path("\\src\\wsm-guest\\agent\\wsm-trim.sh"), "Library/Caches/WSM/wsm-trim.sh")) {
                                 std::string out;
                                 int trc = guest_exec("zsh ~/Library/Caches/WSM/wsm-trim.sh", &out, 120000);
                                 trim_report_ = out;
@@ -879,8 +880,8 @@ void WindowStreamer::setup_assistant_loop() {
     SetupAssistantStep previous = SetupAssistantStep::Unknown;
     int matching_frames = 0;
     int64_t unknown_since = 0;
-    const std::string ppm = root_ + "\\cache\\tmp\\wsm-setup-guard.ppm";
-    wsm::core::QmpUnixClient q(root_ + "\\runtime\\reims-ctl\\vms\\wsm-default\\qmp.sock");
+    const std::string ppm = root_ + wsm::host_path("\\cache\\tmp\\wsm-setup-guard.ppm");
+    wsm::core::QmpUnixClient q(root_ + wsm::host_path("\\runtime\\reims-ctl\\vms\\wsm-default\\qmp.sock"));
     while (running_.load()) {
         if (!watching_ || !setup_active_) {
             previous = SetupAssistantStep::Unknown; matching_frames = 0; unknown_since = 0;
@@ -935,20 +936,20 @@ void WindowStreamer::setup_assistant_loop() {
 void WindowStreamer::post_setup_cleanup() {
     namespace fs = std::filesystem;
     std::error_code ec;
-    const std::string cfg = root_ + "\\runtime\\config\\";
+    const std::string cfg = root_ + wsm::host_path("\\runtime\\config\\");
     if (!fs::exists(cfg + "runtime-ready.json", ec) || fs::exists(cfg + "setup-cleaned", ec)) return;
     // Confirmed working: we got here because macOS booted, logged in, answers over SSH and its
     // window watcher runs. Inside macOS: the installer's own 17 GB copy ("Previous Content").
     std::string out;
-    if (!copy_to_guest(root_ + "\\src\\wsm-guest\\agent\\wsm-shrink.sh", "Library/Caches/WSM/wsm-shrink.sh") ||
+    if (!copy_to_guest(root_ + wsm::host_path("\\src\\wsm-guest\\agent\\wsm-shrink.sh"), "Library/Caches/WSM/wsm-shrink.sh") ||
         guest_exec("taskpolicy -b zsh ~/Library/Caches/WSM/wsm-shrink.sh --leftovers-only", &out, 15 * 60 * 1000) != 0)
         return;  // try again next start
     // On Windows: the downloaded installer / recovery images. Only finished ones: a .part is a
     // download in progress (deleting it killed one), and nothing while a download holds the lock.
     uint64_t freed = 0;
-    const std::string inst = root_ + "\\runtime\\reims-ctl\\installers";
+    const std::string inst = root_ + wsm::host_path("\\runtime\\reims-ctl\\installers");
     {
-        HANDLE lk = CreateFileA((inst + "\\.lock").c_str(), GENERIC_READ | GENERIC_WRITE, 0, nullptr, OPEN_EXISTING, 0, nullptr);
+        HANDLE lk = CreateFileA((inst + wsm::host_path("\\.lock")).c_str(), GENERIC_READ | GENERIC_WRITE, 0, nullptr, OPEN_EXISTING, 0, nullptr);
         if (lk == INVALID_HANDLE_VALUE && GetLastError() == ERROR_SHARING_VIOLATION) return;   // try again next start
         if (lk != INVALID_HANDLE_VALUE) CloseHandle(lk);
         HANDLE snap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
@@ -1145,7 +1146,7 @@ void WindowStreamer::sync_host_window(GuestWin& g) {
     compositor_.create_or_update_window(d, g.owner);
     if (!g.created) {
         g.created = true;
-        std::string bundle = g.bundle, owner = g.owner, icon = root_ + "\\runtime\\apps\\icons\\" + g.bundle + ".ico";
+        std::string bundle = g.bundle, owner = g.owner, icon = root_ + wsm::host_path("\\runtime\\apps\\icons\\") + g.bundle + ".ico";
         uint64_t id = d.window_id;
         // The HWND is created asynchronously on the compositor thread.
         // Relaunching or pinning the taskbar button opens the app as its Start menu shortcut does.
@@ -1670,8 +1671,8 @@ void WindowStreamer::queue_abs(int gx, int gy, bool urgent) {
 void WindowStreamer::input_loop() {
     SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_ABOVE_NORMAL);
     // Its own QMP connection, kept open: every key and click paid a connect and handshake.
-    const std::string vmd = root_ + "\\runtime\\reims-ctl\\vms\\wsm-default";
-    wsm::core::QmpSession qmp(vmd + "\\wsm-in.sock", vmd + "\\qmp.sock");
+    const std::string vmd = root_ + wsm::host_path("\\runtime\\reims-ctl\\vms\\wsm-default");
+    wsm::core::QmpSession qmp(vmd + wsm::host_path("\\wsm-in.sock"), vmd + wsm::host_path("\\qmp.sock"));
     std::set<std::string> held_keys;
     InputCadence cadence;
     HANDLE input_timer = CreateWaitableTimerExW(nullptr, nullptr, CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, TIMER_ALL_ACCESS);
@@ -1705,7 +1706,7 @@ void WindowStreamer::input_loop() {
                 delivered = qmp.execute(cmd, resp, 3000);
             }
             if (!delivered) {
-                std::ofstream(root_ + "\\logs\\window-stream.log", std::ios::app)
+                std::ofstream(root_ + wsm::host_path("\\logs\\window-stream.log"), std::ios::app)
                     << "input-send-event not acknowledged after retries: " << resp.substr(0, 200) << "\n";
                 continue;   // a key release follows in the queue; nothing is thrown away
             }
@@ -1923,8 +1924,8 @@ int WindowStreamer::hit_caption(uint64_t window_id, int x, int y) {
 void WindowStreamer::dump_loop() {
     SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_ABOVE_NORMAL);
     // Its own QMP connection, kept open (a new one per screendump cost a handshake per frame).
-    const std::string vmd = root_ + "\\runtime\\reims-ctl\\vms\\wsm-default";
-    wsm::core::QmpSession qmp(vmd + "\\wsm-cap.sock", vmd + "\\qmp.sock");
+    const std::string vmd = root_ + wsm::host_path("\\runtime\\reims-ctl\\vms\\wsm-default");
+    wsm::core::QmpSession qmp(vmd + wsm::host_path("\\wsm-cap.sock"), vmd + wsm::host_path("\\qmp.sock"));
     std::vector<uint8_t> px;
     while (running_.load()) {
         {

@@ -2,6 +2,7 @@
 // No external Edge browser window, no --app= flag, no browser chrome.
 // Automatically starts wsmd.exe in the background and hosts the WSM Manager interface inside a native HWND.
 
+#include "wsm/host_os.hpp"
 #include <winsock2.h>
 #include <ws2tcpip.h>
 #include <windows.h>
@@ -202,7 +203,7 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR, int nCmdShow) {
     ShowWindow(hwnd, nCmdShow);
     UpdateWindow(hwnd);
 
-    std::wstring user_data_dir = utf8_to_wide(wsm::core::resolve_wsm_root() + "\\cache\\webview2");
+    std::wstring user_data_dir = utf8_to_wide(wsm::core::resolve_wsm_root() + wsm::host_path("\\cache\\webview2"));
     std::filesystem::create_directories(user_data_dir);
 
     CreateCoreWebView2EnvironmentWithOptions(
@@ -232,7 +233,7 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR, int nCmdShow) {
                             // Transparent WebView so the window's Mica backdrop shows through.
                             ComPtr<ICoreWebView2Controller2> c2;
                             if (SUCCEEDED(g_controller.As(&c2))) c2->put_DefaultBackgroundColor({0, 0, 0, 0});
-                            const bool ready = std::filesystem::exists(wsm::core::resolve_wsm_root() + "\\runtime\\config\\runtime-ready.json");
+                            const bool ready = std::filesystem::exists(wsm::core::resolve_wsm_root() + wsm::host_path("\\runtime\\config\\runtime-ready.json"));
                             std::wstring url = ready ? L"http://127.0.0.1:17421/" : L"http://127.0.0.1:17421/setup";
                             if (ready && wcsstr(GetCommandLineW(), L"--settings")) url += L"#settings";
                             // Drag and drop: the page posts dropped files ("install"); a web page

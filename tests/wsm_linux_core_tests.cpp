@@ -148,6 +148,37 @@ int main() {
         std::cout << "[process] capture, timeout, stdin feed and early-exit reader ok\n";
     }
 
+    // 4c. Windows command lines split as CommandLineToArgvW does; ChildProcess pipes and waits
+    {
+        using wsm::core::split_command_line;
+        using V = std::vector<std::string>;
+        CHECK(split_command_line("\"/opt/my tools/reims-ctl\" set wsm-default --env REIMS_VGPU_WINDOW=0") ==
+              (V{"/opt/my tools/reims-ctl", "set", "wsm-default", "--env", "REIMS_VGPU_WINDOW=0"}));
+        CHECK(split_command_line("a \"b \\\"c\\\" d\" e\\f \"\"") == (V{"a", "b \"c\" d", "e\\f", ""}));
+        CHECK(split_command_line("  x\t y  ") == (V{"x", "y"}));
+        CHECK(split_command_line("a\\\\\"b c\"") == (V{"a\\b c"}));   // 2n backslashes + quote: n, quote groups
+
+        wsm::core::ChildProcess child;
+        wsm::core::SpawnOptions o;
+        o.capture_output = true; o.stdin_pipe = true;
+        o.env = {{"LSM_TEST_VALUE", "from-env"}};
+        o.cwd = "/";
+        CHECK(child.spawn({"sh", "-c", "pwd; echo \"$LSM_TEST_VALUE\"; cat; exit 3"}, o));
+        CHECK(child.write("fed\n"));
+        child.close_stdin();
+        std::string out;
+        child.read_all(out, 3000);
+        CHECK(child.wait(3000) && child.exit_code() == 3);
+        CHECK(out == "/\nfrom-env\nfed\n");
+
+        std::string slow;
+        const auto t0 = std::chrono::steady_clock::now();
+        CHECK(wsm::core::run_process({"sleep", "5"}, &slow, 200) == -1);
+        CHECK(std::chrono::steady_clock::now() - t0 < std::chrono::seconds(2));
+        CHECK(wsm::core::run_process({"/nonexistent/program"}) == 127);
+        std::cout << "[process] command-line split, ChildProcess pipes/env/cwd/exit code, timeouts ok\n";
+    }
+
     // 5. SharedFolderManager security rules (block '/', block prefix escape)
     {
         wsm::services::SharedFolderManager sfm;

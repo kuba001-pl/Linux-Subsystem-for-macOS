@@ -1,3 +1,4 @@
+#include "wsm/host_os.hpp"
 #include "wsm/host_probe.hpp"
 #include "wsm/vm_manager.hpp"
 #include "wsm/qmp_unix.hpp"
@@ -109,7 +110,7 @@ int main(int argc, char** argv) {
         reg.load();
         for (const auto& a : reg.list()) {
             wsm::runtime::remove_app_shortcuts(a.name, a.id);
-            std::string ico = wsm::core::resolve_wsm_root() + "\\runtime\\apps\\icons\\" + a.id + ".ico";
+            std::string ico = wsm::core::resolve_wsm_root() + wsm::host_path("\\runtime\\apps\\icons\\") + a.id + ".ico";
             if (!std::filesystem::exists(ico) && !a.icon_path.empty()) wsm::runtime::convert_icns_to_ico(a.icon_path, ico);
             std::string lnk;
             bool ok = wsm::runtime::create_app_start_menu_shortcut(a.name, a.id, ico, lnk);
@@ -204,7 +205,7 @@ int main(int argc, char** argv) {
             std::cerr << "Import failed: " << err << "\n";
             return 1;
         }
-        std::string ico_out = wsm::core::resolve_wsm_root() + "\\runtime\\apps\\icons\\" + info.id + ".ico";
+        std::string ico_out = wsm::core::resolve_wsm_root() + wsm::host_path("\\runtime\\apps\\icons\\") + info.id + ".ico";
         if (!info.icon_path.empty()) {
             wsm::runtime::convert_icns_to_ico(info.icon_path, ico_out);
         }
@@ -226,7 +227,7 @@ int main(int argc, char** argv) {
             std::cerr << "Open failed: " << err << "\n";
             return 1;
         }
-        std::string ico_out = wsm::core::resolve_wsm_root() + "\\runtime\\apps\\icons\\" + info.id + ".ico";
+        std::string ico_out = wsm::core::resolve_wsm_root() + wsm::host_path("\\runtime\\apps\\icons\\") + info.id + ".ico";
         if (!info.icon_path.empty()) wsm::runtime::convert_icns_to_ico(info.icon_path, ico_out);
         std::string lnk;
         wsm::runtime::create_app_start_menu_shortcut(info.name, info.id, ico_out, lnk);
@@ -236,7 +237,7 @@ int main(int argc, char** argv) {
 
     if (cmd == "register-shell") {
         std::string err;
-        if (!wsm::runtime::register_windows_shell_associations(wsm::core::resolve_wsm_root() + "\\build\\native\\bin\\wsm.exe", err)) {
+        if (!wsm::runtime::register_windows_shell_associations(wsm::core::resolve_wsm_root() + wsm::host_path("\\build\\native\\bin\\wsm.exe"), err)) {
             std::cerr << "Shell registration failed: " << err << "\n";
             return 1;
         }
@@ -268,7 +269,7 @@ int main(int argc, char** argv) {
 
     if (cmd == "qmp-dump" && argc >= 3) {
         wsm::core::QmpUnixClient qmp;
-        std::string ppm = wsm::core::resolve_wsm_root() + "\\cache\\tmp\\cli_screendump.ppm";
+        std::string ppm = wsm::core::resolve_wsm_root() + wsm::host_path("\\cache\\tmp\\cli_screendump.ppm");
         std::string err;
         if (!qmp.capture_screendump_ppm(ppm, err)) {
             std::cerr << "QMP screendump failed: " << err << "\n";

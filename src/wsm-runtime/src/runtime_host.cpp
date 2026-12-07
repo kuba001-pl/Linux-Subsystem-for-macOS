@@ -1,3 +1,4 @@
+#include "wsm/host_os.hpp"
 #include "wsm/child_processes.hpp"
 #include "wsm/runtime_host.hpp"
 #include "wsm/qmp_unix.hpp"
@@ -33,13 +34,13 @@ const char* rt_state_name(RtState s) {
 }
 
 RuntimeHost::RuntimeHost(std::string root, std::string vm) : root_(std::move(root)), vm_(std::move(vm)) {
-    vm_dir_ = root_ + "\\runtime\\reims-ctl\\vms\\" + vm_;
-    reims_ctl_ = root_ + "\\cache\\cargo\\bin\\reims-ctl.exe";
+    vm_dir_ = root_ + wsm::host_path("\\runtime\\reims-ctl\\vms\\") + vm_;
+    reims_ctl_ = root_ + wsm::host_path("\\cache\\cargo\\bin\\reims-ctl.exe");
 }
 
 int RuntimeHost::reims(const std::string& args, std::string* out) const {
-    SetEnvironmentVariableA("XDG_DATA_HOME", (root_ + "\\runtime").c_str());
-    SetEnvironmentVariableA("XDG_CACHE_HOME", (root_ + "\\cache").c_str());
+    SetEnvironmentVariableA("XDG_DATA_HOME", (root_ + wsm::host_path("\\runtime")).c_str());
+    SetEnvironmentVariableA("XDG_CACHE_HOME", (root_ + wsm::host_path("\\cache")).c_str());
     std::string cmd = "\"" + reims_ctl_ + "\" " + args;
     SECURITY_ATTRIBUTES sa{sizeof(sa), nullptr, TRUE};
     HANDLE rd = nullptr, wr = nullptr;
@@ -63,16 +64,16 @@ int RuntimeHost::reims(const std::string& args, std::string* out) const {
     WaitForSingleObject(pi.hProcess, INFINITE);
     DWORD code = 1; GetExitCodeProcess(pi.hProcess, &code);
     CloseHandle(pi.hProcess); CloseHandle(pi.hThread);
-    std::ofstream(root_ + "\\logs\\runtime.log", std::ios::app) << "reims-ctl " << args << " -> " << code << "\n" << acc << "\n";
+    std::ofstream(root_ + wsm::host_path("\\logs\\runtime.log"), std::ios::app) << "reims-ctl " << args << " -> " << code << "\n" << acc << "\n";
     if (out) *out = acc;
     return static_cast<int>(code);
 }
 
 uint32_t RuntimeHost::pid() const {
-    std::ifstream f(vm_dir_ + "\\qemu.pid");
+    std::ifstream f(vm_dir_ + wsm::host_path("\\qemu.pid"));
     uint32_t p = 0;
     if (!(f >> p) || !p) return 0;
-    return process_runs_executable(p, root_ + "\\runtime\\reims-ctl\\qemu\\current\\bin\\qemu-system-x86_64.exe") ? p : 0;
+    return process_runs_executable(p, root_ + wsm::host_path("\\runtime\\reims-ctl\\qemu\\current\\bin\\qemu-system-x86_64.exe")) ? p : 0;
 }
 
 bool RuntimeHost::qmp(const std::string& json, std::string& resp, uint32_t timeout_ms) const {
@@ -81,7 +82,7 @@ bool RuntimeHost::qmp(const std::string& json, std::string& resp, uint32_t timeo
 
 RtStatus RuntimeHost::status() const {
     RtStatus s;
-    if (!fs::exists(vm_dir_ + "\\vm.toml")) { s.state = RtState::NotInstalled; return s; }
+    if (!fs::exists(vm_dir_ + wsm::host_path("\\vm.toml"))) { s.state = RtState::NotInstalled; return s; }
     s.pid = pid();
     if (!s.pid) { s.state = RtState::Off; return s; }
     std::string r;
@@ -124,13 +125,13 @@ bool RuntimeHost::ensure_running(std::string& err, uint64_t* took_ms) {
     if (st.state == RtState::NotInstalled) { err = "The macOS runtime isn't installed."; return false; }
     // Setup drives the runtime itself (stops, boots Recovery, restarts): never start it alongside
     // (two QEMUs on one disk) or change its options meanwhile.
-    if (std::filesystem::exists(root_ + "\\runtime\\config\\setup-running")) { err = "macOS is still being set up."; return false; }
+    if (std::filesystem::exists(root_ + wsm::host_path("\\runtime\\config\\setup-running"))) { err = "macOS is still being set up."; return false; }
     if (st.state == RtState::Running || st.state == RtState::Starting) return done();
     if (st.state == RtState::Paused) {
         if (!resume(err)) return false;
         Sleep(250);
         if (status().state != RtState::Paused) return done();
-        std::ifstream log_file(vm_dir_ + "\\qemu.log", std::ios::binary | std::ios::ate);
+        std::ifstream log_file(vm_dir_ + wsm::host_path("\\qemu.log"), std::ios::binary | std::ios::ate);
         std::string tail;
         if (log_file) {
             const auto end = log_file.tellg();
@@ -150,13 +151,13 @@ bool RuntimeHost::ensure_running(std::string& err, uint64_t* took_ms) {
     std::lock_guard<std::mutex> l(mu_);
     // A PID may now belong to another program. Preserve its file for diagnostics, and
     // never let a stale PID prevent startup or cause an unrelated process to be stopped.
-    if (!pid() && fs::exists(vm_dir_ + "\\qemu.pid")) {
+    if (!pid() && fs::exists(vm_dir_ + wsm::host_path("\\qemu.pid"))) {
         std::string reply;
         if (qmp("{\"execute\":\"query-status\"}", reply, 500)) {
             err = "The runtime process identity couldn't be verified. Save a diagnostic report."; return false;
         }
         std::error_code ec;
-        fs::rename(vm_dir_ + "\\qemu.pid", vm_dir_ + "\\qemu.pid.stale-" + std::to_string(GetTickCount64()), ec);
+        fs::rename(vm_dir_ + wsm::host_path("\\qemu.pid"), vm_dir_ + wsm::host_path("\\qemu.pid.stale-") + std::to_string(GetTickCount64()), ec);
         if (ec) { err = "WSM couldn't preserve the stale runtime process record."; return false; }
     }
     apply_profile();
@@ -168,7 +169,7 @@ bool RuntimeHost::ensure_running(std::string& err, uint64_t* took_ms) {
 
 void RuntimeHost::resources(int& cpus, uint64_t& memory_mib) const {
     cpus = 4; memory_mib = 5120;
-    std::ifstream toml(vm_dir_ + "\\vm.toml");
+    std::ifstream toml(vm_dir_ + wsm::host_path("\\vm.toml"));
     for (std::string line; std::getline(toml, line);) {
         const auto eq = line.find('=');
         if (eq == std::string::npos) continue;
@@ -182,8 +183,8 @@ void RuntimeHost::resources(int& cpus, uint64_t& memory_mib) const {
 }
 
 bool RuntimeHost::set_resources(int cpus, uint64_t memory_mib, std::string& err) {
-    if (!fs::exists(vm_dir_ + "\\vm.toml")) { err = "The macOS runtime isn't installed."; return false; }
-    if (fs::exists(root_ + "\\runtime\\config\\setup-running")) { err = "macOS is still being set up."; return false; }
+    if (!fs::exists(vm_dir_ + wsm::host_path("\\vm.toml"))) { err = "The macOS runtime isn't installed."; return false; }
+    if (fs::exists(root_ + wsm::host_path("\\runtime\\config\\setup-running"))) { err = "macOS is still being set up."; return false; }
     std::lock_guard<std::mutex> l(mu_);
     if (reims("set " + vm_ + " --cpus " + std::to_string(cpus) + " --memory " + std::to_string(memory_mib) + "M") != 0) {
         err = "WSM couldn't save the runtime's resources."; return false;
@@ -199,7 +200,7 @@ void RuntimeHost::ensure_free_ssh_port() {
     const int next = pick_free_ssh_port(current);
     if (next <= 0 || next == current) return;
     if (reims("set " + vm_ + " --ssh-port " + std::to_string(next)) == 0)
-        std::ofstream(root_ + "\\logs\\runtime.log", std::ios::app)
+        std::ofstream(root_ + wsm::host_path("\\logs\\runtime.log"), std::ios::app)
             << "SSH port " << current << " is used by another program; the runtime now uses " << next << "\n";
 }
 
@@ -210,15 +211,15 @@ void RuntimeHost::apply_profile() {
     // v2: the installed system disk on virtio-blk instead of emulated SATA (AHCI is slow under
     // WHPX; boot 60 s -> 47 s). Tried once: "2-trial" until macOS is seen up on it
     // (confirm_disk_profile), "2-ahci" when it wasn't and SATA was put back.
-    const std::string mark = vm_dir_ + "\\wsm-profile";
+    const std::string mark = vm_dir_ + wsm::host_path("\\wsm-profile");
     std::string all;
     {
-        std::ifstream toml(vm_dir_ + "\\vm.toml");   // closed before reims-ctl rewrites it
+        std::ifstream toml(vm_dir_ + wsm::host_path("\\vm.toml"));   // closed before reims-ctl rewrites it
         all.assign(std::istreambuf_iterator<char>(toml), std::istreambuf_iterator<char>());
     }
     // Always, once installed: no window for macOS's screen (setup leaves it on; it showed the
     // Apple logo and progress bar at every boot).
-    if (std::filesystem::exists(root_ + "\\runtime\\config\\runtime-ready.json") &&
+    if (std::filesystem::exists(root_ + wsm::host_path("\\runtime\\config\\runtime-ready.json")) &&
         all.find("REIMS_VGPU_WINDOW = \"0\"") == std::string::npos)
         reims("set " + vm_ + " --env REIMS_VGPU_WINDOW=0");
     // WSM's QEMU options, checked against vm.toml itself (setup replaces the extra args, so a
@@ -239,13 +240,13 @@ void RuntimeHost::apply_profile() {
         std::ofstream(mark, std::ios::trunc) << v << "\n";
     }
     // Only once macOS is installed (setup ejects the installer first, as reims-ctl requires).
-    if (v == "1" && std::filesystem::exists(root_ + "\\runtime\\config\\runtime-ready.json") &&
+    if (v == "1" && std::filesystem::exists(root_ + wsm::host_path("\\runtime\\config\\runtime-ready.json")) &&
         reims("set " + vm_ + " --disk-controller virtio") == 0)
         std::ofstream(mark, std::ios::trunc) << "2-trial\n";
 }
 
 std::string RuntimeHost::profile_state() const {
-    std::ifstream in(vm_dir_ + "\\wsm-profile");
+    std::ifstream in(vm_dir_ + wsm::host_path("\\wsm-profile"));
     std::string v;
     std::getline(in, v);
     while (!v.empty() && (v.back() == '\r' || v.back() == ' ')) v.pop_back();
@@ -254,7 +255,7 @@ std::string RuntimeHost::profile_state() const {
 
 void RuntimeHost::confirm_disk_profile(bool came_up) {
     if (profile_state() != "2-trial") return;
-    const std::string mark = vm_dir_ + "\\wsm-profile";
+    const std::string mark = vm_dir_ + wsm::host_path("\\wsm-profile");
     if (came_up) { std::ofstream(mark, std::ios::trunc) << "2\n"; return; }
     // macOS didn't come up on virtio: back to SATA for good, and start again.
     std::string e;
@@ -271,8 +272,8 @@ bool RuntimeHost::compact(std::string& err, uint64_t* before_bytes, uint64_t* af
     namespace fs = std::filesystem;
     std::lock_guard<std::mutex> l(mu_);
     if (pid()) { err = "The runtime must be stopped first."; return false; }
-    const std::string bin = root_ + "\\runtime\\reims-ctl\\qemu\\current\\bin\\qemu-img.exe";
-    const std::string disk = vm_dir_ + "\\disk.qcow2", tmp = vm_dir_ + "\\disk.compact.qcow2", old = vm_dir_ + "\\disk.old.qcow2";
+    const std::string bin = root_ + wsm::host_path("\\runtime\\reims-ctl\\qemu\\current\\bin\\qemu-img.exe");
+    const std::string disk = vm_dir_ + wsm::host_path("\\disk.qcow2"), tmp = vm_dir_ + wsm::host_path("\\disk.compact.qcow2"), old = vm_dir_ + wsm::host_path("\\disk.old.qcow2");
     std::error_code ec;
     // Follow a link: the runtime's folder may live on another drive.
     uint64_t before = fs::file_size(disk, ec);

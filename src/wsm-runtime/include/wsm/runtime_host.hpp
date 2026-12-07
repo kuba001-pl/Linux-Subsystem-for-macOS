@@ -12,6 +12,7 @@
 //   - Paused (QMP "stop"): no app open; vCPUs stop, so no CPU is used. Resume is instant.
 //   - Off: after a longer idle period, the runtime shuts down cleanly and its memory is freed.
 //     The next app start boots macOS (cold start).
+#include "wsm/host_os.hpp"
 #include <cstdint>
 #include <mutex>
 #include <string>
@@ -51,7 +52,7 @@ public:
     void resources(int& cpus, uint64_t& memory_mib) const;
     // Saves new values; they apply at the runtime's next start.
     bool set_resources(int cpus, uint64_t memory_mib, std::string& err);
-    std::string qmp_socket() const { return vm_dir_ + "\\qmp.sock"; }
+    std::string qmp_socket() const { return vm_dir_ + wsm::host_path("\\qmp.sock"); }
 
 private:
     int reims(const std::string& args, std::string* out = nullptr) const;

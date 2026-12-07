@@ -1,3 +1,4 @@
+#include "wsm/host_os.hpp"
 #include "wsm/paths.hpp"
 #include "wsm/app_registry.hpp"
 
@@ -272,7 +273,7 @@ bool AppRegistry::register_app(const std::string& raw_path, AppBundleInfo& out, 
         std::error_code ec;
         fs::create_directories(out_dir, ec);
         // Use CreateProcessA directly (never std::system / cmd.exe quote mangling!)
-        std::string cmd = "\"C:\\Program Files\\7-Zip\\7z.exe\" x -y -o\"" + out_dir.string() + "\" \"" + archive + "\"";
+        std::string cmd = wsm::host_path("\"C:\\Program Files\\7-Zip\\7z.exe\" x -y -o\"") + out_dir.string() + "\" \"" + archive + "\"";
         STARTUPINFOA si{};
         si.cb = sizeof(si);
         PROCESS_INFORMATION pi{};
@@ -298,8 +299,8 @@ bool AppRegistry::register_app(const std::string& raw_path, AppBundleInfo& out, 
             if (entry.path().extension() != ".app") continue;
             std::string s = entry.path().string();
             if (s.find("__MACOSX") != std::string::npos) continue;
-            if (s.find("\\Contents\\Frameworks\\") != std::string::npos) continue;
-            if (s.find("\\Contents\\Library\\") != std::string::npos) continue;
+            if (s.find(wsm::host_path("\\Contents\\Frameworks\\")) != std::string::npos) continue;
+            if (s.find(wsm::host_path("\\Contents\\Library\\")) != std::string::npos) continue;
             if (!fs::exists(entry.path() / "Contents" / "Info.plist", ec)) continue;
             if (!fs::exists(entry.path() / "Contents" / "MacOS", ec)) continue;
 
@@ -344,13 +345,13 @@ bool AppRegistry::register_app(const std::string& raw_path, AppBundleInfo& out, 
     if (fs::is_regular_file(path)) {
         // Also stage original package into W:\Applications (F:\WSM\fs\Applications) for native guest-side installation
         std::error_code copy_ec;
-        fs::create_directories(wsm::core::resolve_wsm_root() + "\\fs\\Applications", copy_ec);
-        fs::copy_file(path, fs::path(wsm::core::resolve_wsm_root() + "\\fs\\Applications") / fs::path(path).filename(),
+        fs::create_directories(wsm::core::resolve_wsm_root() + wsm::host_path("\\fs\\Applications"), copy_ec);
+        fs::copy_file(path, fs::path(wsm::core::resolve_wsm_root() + wsm::host_path("\\fs\\Applications")) / fs::path(path).filename(),
                       fs::copy_options::overwrite_existing, copy_ec);
 
         if (is_nested_container(path)) {
             std::string stem = fs::path(path).stem().string();
-            fs::path extract_dir = fs::path(wsm::core::resolve_wsm_root() + "\\runtime\\apps\\extracted") / stem;
+            fs::path extract_dir = fs::path(wsm::core::resolve_wsm_root() + wsm::host_path("\\runtime\\apps\\extracted")) / stem;
             std::error_code ec;
             fs::remove_all(extract_dir, ec);
 

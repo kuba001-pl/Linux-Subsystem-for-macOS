@@ -1,3 +1,4 @@
+#include "wsm/host_os.hpp"
 #include "wsm/app_installer.hpp"
 #include "wsm/guest_app_path.hpp"
 #include "wsm/shell_integration.hpp"
@@ -241,7 +242,7 @@ void AppInstaller::run(uint64_t, std::string path, bool open_after, bool builtin
 
     const std::string inbox = "Library/Caches/WSM/inbox";
     streamer_.guest_exec("mkdir -p ~/" + inbox + " ~/Library/Caches/WSM/icons", nullptr, 20000);
-    if (!streamer_.copy_to_guest(root_ + "\\src\\wsm-guest\\agent\\wsm-install.sh", "Library/Caches/WSM/wsm-install.sh")) {
+    if (!streamer_.copy_to_guest(root_ + wsm::host_path("\\src\\wsm-guest\\agent\\wsm-install.sh"), "Library/Caches/WSM/wsm-install.sh")) {
         fail("The installer couldn't be copied into the macOS runtime."); return;
     }
     std::string install_cmd;
@@ -321,9 +322,9 @@ void AppInstaller::run(uint64_t, std::string path, bool open_after, bool builtin
     set(85, "Adding to Start menu and Desktop");
     std::vector<std::string> ids, names;
     for (auto& a : found) {
-        std::string png = root_ + "\\runtime\\apps\\icons\\" + a.id + ".png";
-        std::string ico = root_ + "\\runtime\\apps\\icons\\" + a.id + ".ico";
-        fs::create_directories(root_ + "\\runtime\\apps\\icons", ec);
+        std::string png = root_ + wsm::host_path("\\runtime\\apps\\icons\\") + a.id + ".png";
+        std::string ico = root_ + wsm::host_path("\\runtime\\apps\\icons\\") + a.id + ".ico";
+        fs::create_directories(root_ + wsm::host_path("\\runtime\\apps\\icons"), ec);
         if (streamer_.copy_from_guest(a.png, png)) png_to_ico(png, ico);
 
         AppBundleInfo info;

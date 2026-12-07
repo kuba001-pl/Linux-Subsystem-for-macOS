@@ -1,4 +1,5 @@
 #pragma once
+#ifdef _WIN32
 #include <windows.h>
 #include <aclapi.h>
 #include <cstdint>
@@ -91,3 +92,59 @@ inline std::string ssh_private_key_path(const std::string& root) {
     return ssh_private_key_path_impl(root, false);
 }
 }
+#else
+#include "wsm/paths.hpp"
+#include <sys/stat.h>
+#include <unistd.h>
+#include <cstdint>
+#include <filesystem>
+#include <fstream>
+#include <iomanip>
+#include <iterator>
+#include <sstream>
+#include <string>
+
+namespace wsm::runtime {
+// Restrict a file (0600) or directory (0700) to the current user, and check it took: some
+// filesystems (FAT, NTFS through FUSE) ignore permissions and OpenSSH then refuses the key.
+inline bool restrict_to_current_account(const std::filesystem::path& path, bool directory = false) {
+    const mode_t mode = directory ? 0700 : 0600;
+    if (::chmod(path.c_str(), mode) != 0) return false;
+    struct stat st{};
+    return ::stat(path.c_str(), &st) == 0 && st.st_uid == ::getuid() && (st.st_mode & 0777) == mode;
+}
+
+inline bool same_key_contents(const std::filesystem::path& a, const std::filesystem::path& b) {
+    std::ifstream x(a, std::ios::binary), y(b, std::ios::binary);
+    if (!x || !y) return false;
+    return std::string(std::istreambuf_iterator<char>(x), {}) == std::string(std::istreambuf_iterator<char>(y), {});
+}
+
+// The guest key remains in its install. If that filesystem cannot enforce permissions, use a
+// protected per-install copy under the user's data directory, never one shared by installs.
+inline std::string ssh_private_key_path_impl(const std::string& root, bool force_profile_copy) {
+    namespace fs = std::filesystem;
+    const fs::path key = fs::path(root) / "runtime" / "config" / "guest" / "id_ed25519";
+    std::error_code ec;
+    if (!fs::is_regular_file(key, ec)) return {};
+    if (!force_profile_copy && restrict_to_current_account(key)) return key.string();
+    uint64_t h = 14695981039346656037ull;
+    for (unsigned char c : fs::path(root).lexically_normal().string()) { h ^= c; h *= 1099511628211ull; }
+    std::ostringstream id; id << std::hex << std::setw(16) << std::setfill('0') << h;
+    const fs::path dir = wsm::core::xdg_data_home() / "lsm-keys" / id.str();
+    fs::create_directories(dir, ec);
+    if (ec || !restrict_to_current_account(dir, true)) return {};
+    const fs::path copy = dir / "id_ed25519";
+    if (same_key_contents(key, copy) && restrict_to_current_account(copy)) return copy.string();
+    const fs::path temp = dir / ("key-" + std::to_string(::getpid()) + ".tmp");
+    fs::remove(temp, ec);
+    if (!fs::copy_file(key, temp, ec) || !restrict_to_current_account(temp)) { fs::remove(temp, ec); return {}; }
+    fs::rename(temp, copy, ec);
+    if (ec) { fs::remove(temp, ec); return {}; }
+    return restrict_to_current_account(copy) ? copy.string() : std::string{};
+}
+inline std::string ssh_private_key_path(const std::string& root) {
+    return ssh_private_key_path_impl(root, false);
+}
+}
+#endif

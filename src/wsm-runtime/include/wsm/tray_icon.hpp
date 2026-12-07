@@ -1,4 +1,5 @@
 #pragma once
+#ifdef _WIN32
 #include <windows.h>
 #include <shellapi.h>
 #include <atomic>
@@ -79,3 +80,93 @@ private:
     std::thread thread_;
 };
 }
+#else
+// Linux: a StatusNotifier item (Ayatana AppIndicator: KDE, GNOME with the AppIndicator
+// extension, wlroots bars). GTK belongs to the compositor's thread, so the indicator is made and
+// removed there through the GLib main context; with no display (or no AppIndicator library at
+// build time, WSM_HAVE_APPINDICATOR unset) there is simply no tray icon.
+#include <atomic>
+#include <chrono>
+#include <functional>
+#include <future>
+#include <memory>
+#include <string>
+
+#include <gtk/gtk.h>
+#ifdef WSM_HAVE_APPINDICATOR
+#include <libayatana-appindicator/app-indicator.h>
+#endif
+
+namespace wsm::runtime {
+enum class TrayAction { Open, StopRuntime, Quit };
+class TrayIcon {
+public:
+    ~TrayIcon() { stop(); }
+    void start(std::function<void(TrayAction)> action) {
+        action_ = std::move(action);
+#ifdef WSM_HAVE_APPINDICATOR
+        g_idle_add([](gpointer p) -> gboolean {
+            static_cast<TrayIcon*>(p)->create();
+            return G_SOURCE_REMOVE;
+        }, this);
+#endif
+    }
+    void stop() {
+#ifdef WSM_HAVE_APPINDICATOR
+        if (!created_.load()) return;
+        // Removed on the GTK thread; wait briefly (the loop may already have stopped).
+        auto done = std::make_shared<std::promise<void>>();
+        auto finished = done->get_future();
+        struct Job { TrayIcon* self; std::shared_ptr<std::promise<void>> done; };
+        g_idle_add([](gpointer p) -> gboolean {
+            std::unique_ptr<Job> job(static_cast<Job*>(p));
+            job->self->destroy();
+            job->done->set_value();
+            return G_SOURCE_REMOVE;
+        }, new Job{this, done});
+        finished.wait_for(std::chrono::seconds(1));
+        created_.store(false);
+#endif
+    }
+private:
+#ifdef WSM_HAVE_APPINDICATOR
+    void create() {
+        if (created_.load() || !gdk_display_get_default()) return;
+        indicator_ = app_indicator_new("lsm", "lsm", APP_INDICATOR_CATEGORY_APPLICATION_STATUS);
+        app_indicator_set_title(indicator_, "LSM — Mac apps on Linux");
+        menu_ = gtk_menu_new();
+        auto item = [this](const char* label, TrayAction a) {
+            GtkWidget* w = gtk_menu_item_new_with_label(label);
+            g_object_set_data(G_OBJECT(w), "lsm-action", GINT_TO_POINTER(static_cast<int>(a) + 1));
+            g_signal_connect(w, "activate", G_CALLBACK(+[](GtkMenuItem* mi, gpointer self) {
+                const int a = GPOINTER_TO_INT(g_object_get_data(G_OBJECT(mi), "lsm-action")) - 1;
+                auto* tray = static_cast<TrayIcon*>(self);
+                if (tray->action_) tray->action_(static_cast<TrayAction>(a));
+            }), this);
+            gtk_menu_shell_append(GTK_MENU_SHELL(menu_), w);
+        };
+        item("Open LSM", TrayAction::Open);
+        item("Stop macOS", TrayAction::StopRuntime);
+        gtk_menu_shell_append(GTK_MENU_SHELL(menu_), gtk_separator_menu_item_new());
+        item("Quit LSM completely", TrayAction::Quit);
+        gtk_widget_show_all(menu_);
+        app_indicator_set_menu(indicator_, GTK_MENU(menu_));
+        app_indicator_set_status(indicator_, APP_INDICATOR_STATUS_ACTIVE);
+        created_.store(true);
+    }
+    void destroy() {
+        if (indicator_) {
+            app_indicator_set_status(indicator_, APP_INDICATOR_STATUS_PASSIVE);
+            g_object_unref(indicator_);
+            indicator_ = nullptr;
+        }
+        if (menu_) { gtk_widget_destroy(menu_); menu_ = nullptr; }
+    }
+    AppIndicator* indicator_ = nullptr;
+    GtkWidget* menu_ = nullptr;
+#endif
+    std::atomic<bool> created_{false};
+    std::function<void(TrayAction)> action_;
+};
+}
+#endif
