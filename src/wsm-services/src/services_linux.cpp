@@ -1,11 +1,6 @@
 #include "wsm/services.hpp"
 #include "wsm/posix_process.hpp"
 
-#include <errno.h>
-#include <fcntl.h>
-#include <poll.h>
-#include <signal.h>
-#include <sys/wait.h>
 #include <unistd.h>
 
 #include <atomic>
@@ -62,7 +57,7 @@ struct ClipboardBridge::Impl {
     std::atomic<bool> stop_requested{false};
     std::mutex mu;
     std::string last_seen;
-    uint64_t generation = 0;   // bumped by each set_host_text(): a poll that overlapped it is stale
+    uint64_t generation = 0;   // odd while set_host_text() runs: a poll that overlapped it is stale
     std::thread thread;
 };
 
@@ -92,7 +87,8 @@ bool ClipboardBridge::start(TextCallback on_host_clipboard_change) {
                 std::lock_guard<std::mutex> lk(impl_->mu);
                 // Text read while the guest's text was being put on the clipboard may be the
                 // old text: sending it back would overwrite what the user just copied.
-                if (generation == impl_->generation && !current.empty() && current != impl_->last_seen) {
+                if (generation % 2 == 0 && generation == impl_->generation && !current.empty() &&
+                    current != impl_->last_seen) {
                     impl_->last_seen = current;
                     changed = true;
                 }

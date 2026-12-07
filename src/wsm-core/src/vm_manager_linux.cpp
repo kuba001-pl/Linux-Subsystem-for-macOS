@@ -60,11 +60,17 @@ bool send_all_tcp(int fd, const char* data, size_t len) {
 } // namespace
 
 QemuCapabilities probe_qemu_capabilities(const std::string& qemu_binary) {
-    // Asked once per binary: each answer costs starting QEMU.
+    // Asked once per binary build: each answer costs starting QEMU. Keyed on the file's time and
+    // size, so a QEMU installed or updated while the daemon runs is asked again; a QEMU that did
+    // not answer is never remembered (setup checks again after the user installs it).
     static std::mutex mu;
     static std::map<std::string, QemuCapabilities> cache;
+    std::error_code ec;
+    const auto stamp = std::filesystem::last_write_time(qemu_binary, ec).time_since_epoch().count();
+    const auto size = std::filesystem::file_size(qemu_binary, ec);
+    const std::string key = qemu_binary + '\n' + std::to_string(stamp) + '\n' + std::to_string(size);
     std::lock_guard<std::mutex> lock(mu);
-    if (auto it = cache.find(qemu_binary); it != cache.end()) return it->second;
+    if (auto it = cache.find(key); it != cache.end()) return it->second;
     QemuCapabilities caps;
     std::string out;
     if (run_capture({qemu_binary, "-device", "help"}, out, 5000, true)) {
@@ -85,7 +91,7 @@ QemuCapabilities probe_qemu_capabilities(const std::string& qemu_binary) {
             if (drivers.count(preferred)) { caps.audio_driver = preferred; break; }
         }
     }
-    cache[qemu_binary] = caps;
+    if (caps.runs) cache[key] = caps;
     return caps;
 }
 

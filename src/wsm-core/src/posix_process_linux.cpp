@@ -87,6 +87,7 @@ bool run_capture(const std::vector<std::string>& args, std::string& out, int tim
 
     const auto deadline = Clock::now() + std::chrono::milliseconds(timeout_ms);
     char buf[4096];
+    bool truncated = false;
     for (;;) {
         pollfd pfd{pipefd[0], POLLIN, 0};
         const int pr = poll(&pfd, 1, ms_left(deadline));
@@ -95,14 +96,14 @@ bool run_capture(const std::vector<std::string>& args, std::string& out, int tim
         const ssize_t n = read(pipefd[0], buf, sizeof(buf));
         if (n > 0) {
             out.append(buf, static_cast<size_t>(n));
-            if (out.size() > (4u << 20)) break;
+            if (out.size() > (4u << 20)) { truncated = true; break; }
         } else if (n == 0 || errno != EINTR) {
             break;   // EOF: the program closed stdout, normally because it is exiting
         }
     }
     close(pipefd[0]);
     // Stdout closes before the process has finished exiting: give it the rest of the time.
-    return reap(pid, deadline);
+    return reap(pid, deadline) && !truncated;
 }
 
 bool run_with_input(const std::vector<std::string>& args, const std::string& input, int timeout_ms) {
@@ -165,6 +166,9 @@ int spawn_logged(const std::vector<std::string>& args, int log_fd,
     envp.reserve(env_storage.size() + 1);
     for (auto& s : env_storage) envp.push_back(s.data());
     envp.push_back(nullptr);
+    // A log opened while stdin was closed is fd 0, which the child's stdin would overwrite.
+    int moved_log = -1;
+    if (log_fd == STDIN_FILENO) log_fd = moved_log = fcntl(log_fd, F_DUPFD_CLOEXEC, 3);
     const int devnull = open("/dev/null", O_RDWR | O_CLOEXEC);
     const int out_fd = log_fd >= 0 ? log_fd : devnull;
 
@@ -172,6 +176,7 @@ int spawn_logged(const std::vector<std::string>& args, int log_fd,
     if (pid < 0) {
         const int e = errno;
         if (devnull >= 0) close(devnull);
+        if (moved_log >= 0) close(moved_log);
         errno = e;
         return -1;
     }
@@ -183,6 +188,7 @@ int spawn_logged(const std::vector<std::string>& args, int log_fd,
         _exit(127);
     }
     if (devnull >= 0) close(devnull);
+    if (moved_log >= 0) close(moved_log);
     return pid;
 }
 
