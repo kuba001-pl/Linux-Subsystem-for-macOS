@@ -18,7 +18,7 @@ set(CMAKE_RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/bin")
 set(CMAKE_LIBRARY_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/bin")
 set(CMAKE_ARCHIVE_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/lib")
 
-option(LSM_BUILD_COMPOSITOR "Build rootless compositor target" OFF)
+option(LSM_BUILD_COMPOSITOR "Build rootless compositor target" ON)
 option(LSM_BUILD_RUNTIME "Build runtime, daemon, CLI and manager targets" OFF)
 
 if(WIN32)
