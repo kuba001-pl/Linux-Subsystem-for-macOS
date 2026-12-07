@@ -1,5 +1,6 @@
 #include "wsm/vm_manager.hpp"
 #include "wsm/host_probe.hpp"
+#include "wsm/posix_process.hpp"
 
 #include <arpa/inet.h>
 #include <errno.h>
@@ -16,6 +17,9 @@
 #include <deque>
 #include <filesystem>
 #include <fstream>
+#include <map>
+#include <set>
+#include <mutex>
 #include <sstream>
 #include <thread>
 
@@ -53,12 +57,42 @@ bool send_all_tcp(int fd, const char* data, size_t len) {
     return true;
 }
 
+} // namespace
+
+QemuCapabilities probe_qemu_capabilities(const std::string& qemu_binary) {
+    // Asked once per binary: each answer costs starting QEMU.
+    static std::mutex mu;
+    static std::map<std::string, QemuCapabilities> cache;
+    std::lock_guard<std::mutex> lock(mu);
+    if (auto it = cache.find(qemu_binary); it != cache.end()) return it->second;
+    QemuCapabilities caps;
+    std::string out;
+    if (run_capture({qemu_binary, "-device", "help"}, out, 5000, true)) {
+        caps.runs = true;
+        // Only reims' patched QEMU has the Metal-to-Vulkan GPU; distro QEMU does not.
+        caps.reims_gpu = out.find("\"reims-graphics-pci\"") != std::string::npos;
+    }
+    // Distros package audio backends separately (Arch: qemu-audio-pipewire, qemu-audio-pa).
+    // Asking for one that is not installed stops QEMU before it starts.
+    if (caps.runs && run_capture({qemu_binary, "-audiodev", "help"}, out, 5000, true)) {
+        std::istringstream lines(out);
+        std::set<std::string> drivers;
+        for (std::string line; std::getline(lines, line);) {
+            while (!line.empty() && (line.back() == '\r' || line.back() == ' ')) line.pop_back();
+            drivers.insert(line);
+        }
+        for (const char* preferred : {"pipewire", "pa", "alsa"}) {
+            if (drivers.count(preferred)) { caps.audio_driver = preferred; break; }
+        }
+    }
+    cache[qemu_binary] = caps;
+    return caps;
+}
+
+namespace {
+
 bool has_reims_vgpu_support(const VmConfig& cfg) {
-    if (!cfg.enable_reims_vgpu) return false;
-    std::error_code ec;
-    // Standard distro QEMU doesn't compile in reims-graphics-pci; use it when bundled reims-ctl QEMU or ROM exists.
-    if (cfg.qemu_binary.find("reims-ctl") != std::string::npos) return true;
-    return !cfg.reims_rom_path.empty() && std::filesystem::exists(cfg.reims_rom_path, ec);
+    return cfg.enable_reims_vgpu && probe_qemu_capabilities(cfg.qemu_binary).reims_gpu;
 }
 
 } // namespace
@@ -103,7 +137,7 @@ std::vector<std::string> VmManager::build_qemu_args(const VmConfig& cfg) const {
     args.push_back("-global");
     args.push_back("ICH9-LPC.disable_s3=1");
     args.push_back("-device");
-    args.push_back("pcie-root-port,bus=pcie.0,addr=0x1,slot=1,speed=16,width=32");
+    args.push_back("pcie-root-port,bus=pcie.0,addr=0x1,slot=1");   // a PCIe 4.0 x32 link by default
 
     if (!cfg.smc_osk.empty()) {
         args.push_back("-device");
@@ -113,7 +147,7 @@ std::vector<std::string> VmManager::build_qemu_args(const VmConfig& cfg) const {
     args.push_back("-smbios");
     args.push_back("type=2");
     args.push_back("-smbios");
-    args.push_back("type=17,speed=2666,memory_type=26");
+    args.push_back("type=17,speed=2666");
 
     args.push_back("-drive");
     args.push_back("if=pflash,format=raw,readonly=on,file=" + cfg.ovmf_code_path);
@@ -149,8 +183,11 @@ std::vector<std::string> VmManager::build_qemu_args(const VmConfig& cfg) const {
         args.push_back("-device");
         args.push_back(gfx);
     } else {
+        // Standard VGA in the GPU's slot: q35 would put it at 0x1, the root port's slot.
         args.push_back("-vga");
-        args.push_back("std");
+        args.push_back("none");
+        args.push_back("-device");
+        args.push_back("VGA,id=gfx,bus=pcie.0,addr=0x4");
     }
 
     if (cfg.headless) {
@@ -174,9 +211,9 @@ std::vector<std::string> VmManager::build_qemu_args(const VmConfig& cfg) const {
     args.push_back("-device");
     args.push_back("virtio-net-pci,netdev=net0,addr=0x3");
 
-    // PipeWire/PulseAudio audio on Linux (falls back cleanly inside QEMU if no audio daemon)
+    // PipeWire, PulseAudio or ALSA, whichever this QEMU has; silent ("none") without any.
     args.push_back("-audiodev");
-    args.push_back("pa,id=snd0");
+    args.push_back(probe_qemu_capabilities(cfg.qemu_binary).audio_driver + ",id=snd0");
     args.push_back("-device");
     args.push_back("virtio-sound-pci,id=audio,audiodev=snd0,addr=0x7,streams=1");
 
@@ -260,37 +297,17 @@ bool VmManager::start(const VmConfig& cfg, std::string& err) {
 
     int log_fd = open(qemu_log_path_.c_str(), O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0644);
 
-    pid_t child = fork();
+    const pid_t child = spawn_logged(args, log_fd, {
+        {"REIMS_VGPU_WINDOW", cfg.headless ? "0" : "1"},
+        {"REIMS_VGPU_LOG", "info"},
+    });
     if (child < 0) {
-        int e = errno;
+        const int e = errno;
         if (log_fd >= 0) close(log_fd);
-        err = std::string("fork() failed for QEMU: ") + std::strerror(e);
+        err = std::string("Could not start QEMU: ") + std::strerror(e);
         last_error_ = err;
         state_ = VmState::Crashed;
         return false;
-    }
-
-    if (child == 0) {
-        // Child process: redirect stdout/stderr to qemu log, set reims env, execvp without shell.
-        if (log_fd >= 0) {
-            dup2(log_fd, STDOUT_FILENO);
-            dup2(log_fd, STDERR_FILENO);
-            close(log_fd);
-        }
-        int devnull = open("/dev/null", O_RDONLY);
-        if (devnull >= 0) {
-            dup2(devnull, STDIN_FILENO);
-            close(devnull);
-        }
-        setenv("REIMS_VGPU_WINDOW", cfg.headless ? "0" : "1", 1);
-        setenv("REIMS_VGPU_LOG", "info", 1);
-
-        std::vector<char*> argv;
-        argv.reserve(args.size() + 1);
-        for (auto& a : args) argv.push_back(a.data());
-        argv.push_back(nullptr);
-        execvp(argv[0], argv.data());
-        _exit(127);
     }
 
     if (log_fd >= 0) close(log_fd);
@@ -454,9 +471,10 @@ VmStatus VmManager::status(bool guest_agent_connected) const {
 
     int wstatus = 0;
     pid_t r = waitpid(static_cast<pid_t>(pid_), &wstatus, WNOHANG);
-    if (r == static_cast<pid_t>(pid_)) {
-        uint32_t code = WIFEXITED(wstatus) ? static_cast<uint32_t>(WEXITSTATUS(wstatus))
-                                           : (WIFSIGNALED(wstatus) ? static_cast<uint32_t>(128 + WTERMSIG(wstatus)) : 1u);
+    if (r == static_cast<pid_t>(pid_) || (r < 0 && errno == ECHILD)) {
+        // ECHILD: reaped elsewhere, its exit code is gone.
+        uint32_t code = r < 0 ? 1u : WIFEXITED(wstatus) ? static_cast<uint32_t>(WEXITSTATUS(wstatus))
+                                   : (WIFSIGNALED(wstatus) ? static_cast<uint32_t>(128 + WTERMSIG(wstatus)) : 1u);
         last_exit_code_ = code;
         pid_ = 0;
         st.pid = 0;
@@ -467,6 +485,7 @@ VmStatus VmManager::status(bool guest_agent_connected) const {
             std::string tail = read_qemu_log_tail(10);
             st.last_error = "QEMU exited with code " + std::to_string(code) +
                             (tail.empty() ? "" : ": " + tail);
+            last_error_ = st.last_error;   // the process is reaped: later calls can't ask again
         }
         return st;
     }

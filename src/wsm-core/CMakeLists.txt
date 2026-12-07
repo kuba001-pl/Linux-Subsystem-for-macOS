@@ -15,6 +15,7 @@ else()
         src/host_probe_linux.cpp
         src/vm_manager_linux.cpp
         src/qmp_unix_linux.cpp
+        src/posix_process_linux.cpp
     )
     target_link_libraries(wsm-core PUBLIC
         wsm-proto

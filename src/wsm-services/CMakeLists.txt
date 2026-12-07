@@ -13,6 +13,7 @@ else()
     )
     target_link_libraries(wsm-services PUBLIC
         wsm-proto
+        wsm-core
         Threads::Threads
     )
 endif()

@@ -137,8 +137,11 @@ inline std::string current_exe_path() {
 // Priority:
 //   1. $LSM_ROOT or $WSM_ROOT environment variable
 //   2. $XDG_CONFIG_HOME/lsm/root.txt (or legacy wsm/root.txt)
-//   3. Directory relative to /proc/self/exe if it contains src/wsm-manager, ui, or share/lsm/ui
-//   4. $XDG_DATA_HOME/lsm (default ~/.local/share/lsm)
+//   3. A source checkout or portable folder holding the executable: the directory with
+//      src/wsm-manager above it (a build tree), or with ui/ next to the executable
+//   4. $XDG_DATA_HOME/lsm (default ~/.local/share/lsm), which is where installs keep their data:
+//      an install's prefix (/usr, ~/.local) is never the root, the runtime writes under the root
+//      and the prefix is read-only or shared.
 inline std::string resolve_wsm_root() {
     namespace fs = std::filesystem;
 
@@ -176,9 +179,7 @@ inline std::string resolve_wsm_root() {
         fs::path p = fs::path(exe).parent_path();
         std::error_code ec;
         for (int up = 0; up < 4; ++up) {
-            if (fs::exists(p / "src" / "wsm-manager", ec) ||
-                fs::exists(p / "ui", ec) ||
-                fs::exists(p / "share" / "lsm" / "ui", ec)) {
+            if (fs::exists(p / "src" / "wsm-manager", ec) || (up == 0 && fs::is_directory(p / "ui", ec))) {
                 return p.string();
             }
             if (!p.has_parent_path() || p == p.parent_path()) break;

@@ -56,6 +56,17 @@ struct VmConfig {
     std::string smc_osk = "ourhardworkbythesewordsguardedpleasedontsteal(c)AppleComputerInc";
 };
 
+#ifndef _WIN32
+// What a QEMU binary can do: distro QEMU differs from reims' build (no Metal-to-Vulkan GPU) and
+// between distros (audio backends are separate packages).
+struct QemuCapabilities {
+    bool runs = false;                  // answered `-device help`
+    bool reims_gpu = false;             // has reims-graphics-pci
+    std::string audio_driver = "none";  // pipewire, pa or alsa when installed
+};
+QemuCapabilities probe_qemu_capabilities(const std::string& qemu_binary);
+#endif
+
 struct VmStatus {
     VmState state = VmState::Stopped;
     uint32_t pid = 0;
@@ -100,7 +111,7 @@ private:
     mutable uint32_t pid_ = 0;
     mutable uint32_t last_exit_code_ = 0;
     uint64_t start_tick_ms_ = 0;
-    std::string last_error_;
+    mutable std::string last_error_;
     std::string last_cmdline_;
     std::string qemu_log_path_;
 };

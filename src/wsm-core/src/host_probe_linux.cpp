@@ -1,4 +1,5 @@
 #include "wsm/host_probe.hpp"
+#include "wsm/vm_manager.hpp"
 
 #include <dlfcn.h>
 #include <errno.h>
@@ -422,6 +423,15 @@ HostSystemReport probe_host_system(const std::string& wsm_root) {
     r.storage_free_bytes = read_free_disk_bytes(wsm_root);
     r.whpx = probe_whpx(true);
     r.primary_gpu = probe_primary_gpu();
+
+    r.qemu_binary = find_system_qemu(wsm_root);
+    const QemuCapabilities qemu = probe_qemu_capabilities(r.qemu_binary);
+    r.qemu_runs = qemu.runs;
+    r.qemu_reims_gpu = qemu.reims_gpu;
+    r.qemu_audio_driver = qemu.audio_driver;
+    r.ovmf_code_path = find_system_ovmf_code(wsm_root + "/runtime/reims-ctl/vms/wsm-default");
+    std::error_code ec;
+    r.ovmf_present = std::filesystem::exists(r.ovmf_code_path, ec);
     return r;
 }
 
@@ -437,6 +447,16 @@ std::string host_report_to_json(const HostSystemReport& r) {
         << "  \"avail_ram_mb\": " << (r.avail_ram_bytes / (1024ULL * 1024ULL)) << ",\n"
         << "  \"wsm_root\": \"" << json_escape(r.wsm_root) << "\",\n"
         << "  \"storage_free_gb\": " << (r.storage_free_bytes / (1024ULL * 1024ULL * 1024ULL)) << ",\n"
+        << "  \"qemu\": {\n"
+        << "    \"binary\": \"" << json_escape(r.qemu_binary) << "\",\n"
+        << "    \"runs\": " << (r.qemu_runs ? "true" : "false") << ",\n"
+        << "    \"reims_gpu\": " << (r.qemu_reims_gpu ? "true" : "false") << ",\n"
+        << "    \"audio_driver\": \"" << json_escape(r.qemu_audio_driver) << "\"\n"
+        << "  },\n"
+        << "  \"ovmf\": {\n"
+        << "    \"code\": \"" << json_escape(r.ovmf_code_path) << "\",\n"
+        << "    \"present\": " << (r.ovmf_present ? "true" : "false") << "\n"
+        << "  },\n"
         << "  \"whpx\": {\n"
         << "    \"dll_present\": " << (r.whpx.dll_present ? "true" : "false") << ",\n"
         << "    \"hypervisor_present\": " << (r.whpx.hypervisor_present ? "true" : "false") << ",\n"

@@ -1,4 +1,5 @@
 #include "wsm/services.hpp"
+#include "wsm/posix_process.hpp"
 
 #include <errno.h>
 #include <fcntl.h>
@@ -20,6 +21,8 @@ namespace wsm::services {
 
 namespace {
 
+using wsm::core::run_capture;
+
 bool cmd_exists(const char* name) {
     const char* path_env = std::getenv("PATH");
     if (!path_env) path_env = "/usr/local/bin:/usr/bin:/bin";
@@ -35,127 +38,6 @@ bool cmd_exists(const char* name) {
         if (colon == std::string::npos) break;
         pos = colon + 1;
     }
-    return false;
-}
-
-bool run_capture_stdout(const std::vector<std::string>& args, std::string& out, int timeout_ms = 500) {
-    if (args.empty()) return false;
-    int pipefd[2];
-    if (pipe2(pipefd, O_CLOEXEC) != 0) return false;
-
-    pid_t pid = fork();
-    if (pid < 0) {
-        close(pipefd[0]);
-        close(pipefd[1]);
-        return false;
-    }
-    if (pid == 0) {
-        close(pipefd[0]);
-        dup2(pipefd[1], STDOUT_FILENO);
-        close(pipefd[1]);
-        int devnull = open("/dev/null", O_RDWR);
-        if (devnull >= 0) {
-            dup2(devnull, STDIN_FILENO);
-            dup2(devnull, STDERR_FILENO);
-            close(devnull);
-        }
-        std::vector<char*> argv;
-        argv.reserve(args.size() + 1);
-        for (const auto& a : args) argv.push_back(const_cast<char*>(a.c_str()));
-        argv.push_back(nullptr);
-        execvp(argv[0], argv.data());
-        _exit(127);
-    }
-
-    close(pipefd[1]);
-    fcntl(pipefd[0], F_SETFL, O_NONBLOCK);
-    out.clear();
-
-    auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(timeout_ms);
-    char buf[4096];
-    bool eof = false;
-    while (!eof && std::chrono::steady_clock::now() < deadline) {
-        struct pollfd pfd{pipefd[0], POLLIN, 0};
-        int rem = static_cast<int>(std::chrono::duration_cast<std::chrono::milliseconds>(
-            deadline - std::chrono::steady_clock::now()).count());
-        if (rem < 1) rem = 1;
-        int pr = poll(&pfd, 1, rem);
-        if (pr > 0) {
-            ssize_t n = read(pipefd[0], buf, sizeof(buf));
-            if (n > 0) {
-                out.append(buf, static_cast<size_t>(n));
-                if (out.size() > (4u << 20)) break;
-            } else if (n == 0) {
-                eof = true;
-            } else if (errno != EAGAIN && errno != EINTR) {
-                break;
-            }
-        } else if (pr == 0) {
-            break;
-        }
-    }
-    close(pipefd[0]);
-
-    int st = 0;
-    if (waitpid(pid, &st, WNOHANG) == 0) {
-        kill(pid, SIGKILL);
-        waitpid(pid, &st, 0);
-        return false;
-    }
-    return WIFEXITED(st) && WEXITSTATUS(st) == 0;
-}
-
-bool run_feed_stdin(const std::vector<std::string>& args, const std::string& input, int timeout_ms = 500) {
-    if (args.empty()) return false;
-    int pipefd[2];
-    if (pipe2(pipefd, O_CLOEXEC) != 0) return false;
-
-    pid_t pid = fork();
-    if (pid < 0) {
-        close(pipefd[0]);
-        close(pipefd[1]);
-        return false;
-    }
-    if (pid == 0) {
-        close(pipefd[1]);
-        dup2(pipefd[0], STDIN_FILENO);
-        close(pipefd[0]);
-        int devnull = open("/dev/null", O_WRONLY);
-        if (devnull >= 0) {
-            dup2(devnull, STDOUT_FILENO);
-            dup2(devnull, STDERR_FILENO);
-            close(devnull);
-        }
-        std::vector<char*> argv;
-        argv.reserve(args.size() + 1);
-        for (const auto& a : args) argv.push_back(const_cast<char*>(a.c_str()));
-        argv.push_back(nullptr);
-        execvp(argv[0], argv.data());
-        _exit(127);
-    }
-
-    close(pipefd[0]);
-    size_t written = 0;
-    while (written < input.size()) {
-        ssize_t n = write(pipefd[1], input.data() + written, input.size() - written);
-        if (n < 0) {
-            if (errno == EINTR) continue;
-            break;
-        }
-        written += static_cast<size_t>(n);
-    }
-    close(pipefd[1]);
-
-    // Note: wl-copy forks a background daemon to hold the Wayland selection and exits promptly.
-    auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(timeout_ms);
-    int st = 0;
-    while (std::chrono::steady_clock::now() < deadline) {
-        pid_t r = waitpid(pid, &st, WNOHANG);
-        if (r == pid) return WIFEXITED(st) && WEXITSTATUS(st) == 0;
-        std::this_thread::sleep_for(std::chrono::milliseconds(10));
-    }
-    kill(pid, SIGKILL);
-    waitpid(pid, &st, 0);
     return false;
 }
 
@@ -180,6 +62,7 @@ struct ClipboardBridge::Impl {
     std::atomic<bool> stop_requested{false};
     std::mutex mu;
     std::string last_seen;
+    uint64_t generation = 0;   // bumped by each set_host_text(): a poll that overlapped it is stale
     std::thread thread;
 };
 
@@ -201,11 +84,15 @@ bool ClipboardBridge::start(TextCallback on_host_clipboard_change) {
                 std::this_thread::sleep_for(std::chrono::milliseconds(100));
             }
             if (impl_->stop_requested.load()) break;
+            uint64_t generation = 0;
+            { std::lock_guard<std::mutex> lk(impl_->mu); generation = impl_->generation; }
             std::string current = get_host_text();
             bool changed = false;
             {
                 std::lock_guard<std::mutex> lk(impl_->mu);
-                if (!current.empty() && current != impl_->last_seen) {
+                // Text read while the guest's text was being put on the clipboard may be the
+                // old text: sending it back would overwrite what the user just copied.
+                if (generation == impl_->generation && !current.empty() && current != impl_->last_seen) {
                     impl_->last_seen = current;
                     changed = true;
                 }
@@ -227,39 +114,39 @@ void ClipboardBridge::stop() {
 }
 
 bool ClipboardBridge::set_host_text(const std::string& utf8_text) {
-    {
-        std::lock_guard<std::mutex> lk(impl_->mu);
-        impl_->last_seen = utf8_text;
-    }
-    if (is_wayland_session() && cmd_exists("wl-copy")) {
-        return run_feed_stdin({"wl-copy", "--type", "text/plain;charset=utf-8"}, utf8_text);
-    }
-    if (is_x11_session() && cmd_exists("xclip")) {
-        return run_feed_stdin({"xclip", "-selection", "clipboard", "-in"}, utf8_text);
-    }
-    if (is_x11_session() && cmd_exists("xsel")) {
-        return run_feed_stdin({"xsel", "--clipboard", "--input"}, utf8_text);
-    }
-    return false;
+    { std::lock_guard<std::mutex> lk(impl_->mu); impl_->generation++; }
+    using wsm::core::run_with_input;
+    // Wayland first, then X11 (XWayland apps share the clipboard through the desktop).
+    const bool ok =
+        (is_wayland_session() && cmd_exists("wl-copy") &&
+         run_with_input({"wl-copy", "--type", "text/plain;charset=utf-8"}, utf8_text)) ||
+        (is_x11_session() && cmd_exists("xclip") &&
+         run_with_input({"xclip", "-selection", "clipboard", "-in"}, utf8_text)) ||
+        (is_x11_session() && cmd_exists("xsel") &&
+         run_with_input({"xsel", "--clipboard", "--input"}, utf8_text));
+    std::lock_guard<std::mutex> lk(impl_->mu);
+    impl_->generation++;
+    if (ok) impl_->last_seen = utf8_text;
+    return ok;
 }
 
 std::string ClipboardBridge::get_host_text() const {
     std::string out;
     if (is_wayland_session() && cmd_exists("wl-paste")) {
-        if (run_capture_stdout({"wl-paste", "--no-newline", "--type", "text/plain;charset=utf-8"}, out)) {
+        if (run_capture({"wl-paste", "--no-newline", "--type", "text/plain;charset=utf-8"}, out)) {
             return out;
         }
-        if (run_capture_stdout({"wl-paste", "--no-newline"}, out)) {
+        if (run_capture({"wl-paste", "--no-newline"}, out)) {
             return out;
         }
     }
     if (is_x11_session() && cmd_exists("xclip")) {
-        if (run_capture_stdout({"xclip", "-selection", "clipboard", "-out"}, out)) {
+        if (run_capture({"xclip", "-selection", "clipboard", "-out"}, out)) {
             return out;
         }
     }
     if (is_x11_session() && cmd_exists("xsel")) {
-        if (run_capture_stdout({"xsel", "--clipboard", "--output"}, out)) {
+        if (run_capture({"xsel", "--clipboard", "--output"}, out)) {
             return out;
         }
     }
