@@ -129,6 +129,8 @@ struct WindowEntry {
     HostRect restored{};         // before fullscreen
 
     bool caption_pressed = false;   // left press on the guest's title bar, not yet a drag
+    bool swallow_left_release = false;   // its press was the host's (minimize, fullscreen ...)
+    bool full_redraw = false;       // the frame changed size: margins it no longer covers too
     double caption_root_x = 0, caption_root_y = 0;
     proto::InputMouseButtonEvent caption_event{};
     const char* cursor_name = nullptr;
@@ -173,10 +175,15 @@ struct RootlessCompositor::Impl {
     std::unordered_map<uint64_t, std::unique_ptr<WindowEntry>> windows;
     std::unordered_map<GtkWidget*, uint64_t> widget_to_id;
     std::unordered_map<std::string, GdkCursor*> cursors;
+    std::mutex post_mutex;
+    bool accepting = false;          // post() queues work (under post_mutex): between start and shutdown
+    std::set<guint> timers;          // GTK thread only: removed at shutdown, so none outlives Impl
 
     // Runs fn on the GTK thread later (PostMessage semantics, also from the GTK thread itself).
+    // Nothing is queued once shutdown has begun, so no job can outlive the GTK thread's drain.
     bool post(std::function<void()> fn) {
-        if (!running.load() || quitting.load()) return false;
+        std::lock_guard<std::mutex> gate(post_mutex);
+        if (!accepting) return false;
         struct Job { Impl* self; std::function<void()> fn; };
         g_idle_add_full(G_PRIORITY_DEFAULT, [](gpointer p) -> gboolean {
             auto* job = static_cast<Job*>(p);
@@ -184,6 +191,19 @@ struct RootlessCompositor::Impl {
             return G_SOURCE_REMOVE;
         }, new Job{this, std::move(fn)}, [](gpointer p) { delete static_cast<Job*>(p); });
         return true;
+    }
+
+    // A GTK-thread timer; fn returns true to run again. Removed at shutdown if still pending.
+    void add_timer(guint interval_ms, std::function<bool()> fn) {
+        struct Timer { Impl* self; std::function<bool()> fn; guint id = 0; };
+        auto* t = new Timer{this, std::move(fn)};
+        t->id = g_timeout_add_full(G_PRIORITY_DEFAULT, interval_ms, [](gpointer p) -> gboolean {
+            auto* t = static_cast<Timer*>(p);
+            const bool again = !t->self->quitting.load() && t->fn();
+            if (!again) t->self->timers.erase(t->id);
+            return again ? G_SOURCE_CONTINUE : G_SOURCE_REMOVE;
+        }, t, [](gpointer p) { delete static_cast<Timer*>(p); });
+        timers.insert(t->id);
     }
 
     WindowEntry* entry_of(GtkWidget* w) {
@@ -370,28 +390,25 @@ struct RootlessCompositor::Impl {
     // The window manager owns a move or resize once it starts; GTK gets no release for it.
     // Poll the pointer until the button is up, then end it as Windows' WM_EXITSIZEMOVE does.
     void watch_move_end(uint64_t wid) {
-        g_timeout_add_full(G_PRIORITY_DEFAULT, 40, [](gpointer p) -> gboolean {
-            auto* job = static_cast<std::pair<Impl*, uint64_t>*>(p);
-            Impl* self = job->first;
-            if (self->quitting.load()) return G_SOURCE_REMOVE;
+        add_timer(40, [this, wid]() -> bool {
             int ended_edge = 0; HostRect last{};
             {
-                std::lock_guard<std::recursive_mutex> lock(self->mutex);
-                auto it = self->windows.find(job->second);
-                if (it == self->windows.end() || !it->second->window) return G_SOURCE_REMOVE;
+                std::lock_guard<std::recursive_mutex> lock(mutex);
+                auto it = windows.find(wid);
+                if (it == windows.end() || !it->second->window) return false;
                 auto& e = *it->second;
                 GdkWindow* gw = gtk_widget_get_window(e.window);
                 GdkSeat* seat = gdk_display_get_default_seat(gdk_display_get_default());
                 GdkModifierType mask{};
                 if (gw && seat) gdk_window_get_device_position(gw, gdk_seat_get_pointer(seat), nullptr, nullptr, &mask);
-                if (mask & (GDK_BUTTON1_MASK | GDK_BUTTON2_MASK | GDK_BUTTON3_MASK)) return G_SOURCE_CONTINUE;
+                if (mask & (GDK_BUTTON1_MASK | GDK_BUTTON2_MASK | GDK_BUTTON3_MASK)) return true;
                 e.in_move = false;
                 e.applied = {-1, -1, -1, -1};   // the runtime's next geometry is applied as is
                 if (e.sizing_edge) { ended_edge = e.sizing_edge; e.sizing_edge = 0; last = e.host; }
             }
-            if (ended_edge) self->report_resize(job->second, 2, ended_edge, last);
-            return G_SOURCE_REMOVE;
-        }, new std::pair<Impl*, uint64_t>(this, wid), [](gpointer p) { delete static_cast<std::pair<Impl*, uint64_t>*>(p); });
+            if (ended_edge) report_resize(wid, 2, ended_edge, last);
+            return false;
+        });
     }
 
     void send_button(uint64_t wid, double x, double y, int button, bool pressed, int clicks, guint state) {
@@ -450,24 +467,24 @@ struct RootlessCompositor::Impl {
         auto* self = static_cast<Impl*>(data);
         uint64_t wid = 0;
         { std::lock_guard<std::recursive_mutex> lock(self->mutex);
-          if (auto* e = self->entry_of(w)) { wid = e->window_id; e->focused = ev->in != 0; if (!ev->in) e->held_keys.clear(); } }
+          if (auto* e = self->entry_of(w)) {
+              wid = e->window_id; e->focused = ev->in != 0;
+              if (!ev->in) { e->held_keys.clear(); e->caption_pressed = false; e->swallow_left_release = false; }
+          } }
         if (!wid) return FALSE;
         if (ev->in) {
             self->notify_action(wid, proto::WindowActionKind::Focus);
         } else if (self->callbacks.on_focus_lost) {
             // Focus moving to another app window keeps keys held; anything else releases them.
             // Which window gets it is only known once the desktop has moved it, so look shortly.
-            g_timeout_add_full(G_PRIORITY_DEFAULT, 80, [](gpointer p) -> gboolean {
-                auto* job = static_cast<std::pair<Impl*, uint64_t>*>(p);
-                Impl* s = job->first;
-                if (s->quitting.load()) return G_SOURCE_REMOVE;
+            self->add_timer(80, [self, wid]() -> bool {
                 bool to_own = false;
-                { std::lock_guard<std::recursive_mutex> lock(s->mutex);
-                  for (const auto& [id, e] : s->windows)
+                { std::lock_guard<std::recursive_mutex> lock(self->mutex);
+                  for (const auto& [id, e] : self->windows)
                       if (e->window && gtk_window_is_active(GTK_WINDOW(e->window))) { to_own = true; break; } }
-                if (!to_own) s->callbacks.on_focus_lost(job->second);
-                return G_SOURCE_REMOVE;
-            }, new std::pair<Impl*, uint64_t>(self, wid), [](gpointer p) { delete static_cast<std::pair<Impl*, uint64_t>*>(p); });
+                if (!to_own) self->callbacks.on_focus_lost(wid);
+                return false;
+            });
         }
         return FALSE;
     }
@@ -521,7 +538,13 @@ struct RootlessCompositor::Impl {
                 report_size = true;
                 e->reported_w = r.w; e->reported_h = r.h;
             }
-            report_move = self->x11 && !first && !e->fullscreen && !e->menu && (r.x != before.x || r.y != before.y);
+            // Never while the desktop is still carrying out a fullscreen change (its in-between
+            // sizes are not the user's), nor during an edge drag (the runtime's resize follows
+            // the edge from the position the drag started at).
+            const bool settling = e->fullscreen_requests > 0;
+            if (settling) report_size = false;
+            report_move = self->x11 && !first && !settling && !e->sizing_edge && !e->fullscreen && !e->menu &&
+                          (r.x != before.x || r.y != before.y);
             if (report_size || report_move || edge) gtk_widget_queue_draw(w);
         }
         const float k = self->drawn_scale.load();
@@ -542,6 +565,7 @@ struct RootlessCompositor::Impl {
             auto* e = self->entry_of(w);
             if (!e) return FALSE;
             wid = e->window_id;
+            if (e->caption_pressed && !(ev->state & GDK_BUTTON1_MASK)) e->caption_pressed = false;   // release lost
             if (e->caption_pressed) {
                 // Past the drag threshold: the press becomes a native window move.
                 int threshold = 8;
@@ -596,6 +620,10 @@ struct RootlessCompositor::Impl {
             if (!e) return FALSE;
             wid = e->window_id;
             popup = e->popup && !e->menu;
+            if (!pressed && button == 0 && e->swallow_left_release) {
+                e->swallow_left_release = false;   // its press never reached the app
+                return TRUE;
+            }
             if (!pressed && e->caption_pressed && button == 0) {
                 e->caption_pressed = false;   // released in place: a click on the title bar
                 caption_release = true;
@@ -641,9 +669,14 @@ struct RootlessCompositor::Impl {
               fullscreen = it->second->fullscreen; }
             int ht = inside ? self->callbacks.hit_caption(wid, mx, my) : 0;
             if (fullscreen && ht == HTCAPTION) ht = 0;
-            if (ht == HTTRANSPARENT || ht == HTCLOSE) return TRUE;
-            if (ht == HTMINBUTTON) { gtk_window_iconify(GTK_WINDOW(w)); return TRUE; }
-            if (ht == HTMAXBUTTON) { self->toggle_fullscreen(wid); return TRUE; }
+            if (ht == HTTRANSPARENT || ht == HTCLOSE || ht == HTMINBUTTON || ht == HTMAXBUTTON) {
+                // The host's own press: its release must not reach the app either.
+                { std::lock_guard<std::recursive_mutex> lock(self->mutex);
+                  if (auto it = self->windows.find(wid); it != self->windows.end()) it->second->swallow_left_release = true; }
+                if (ht == HTMINBUTTON) gtk_window_iconify(GTK_WINDOW(w));
+                if (ht == HTMAXBUTTON) self->toggle_fullscreen(wid);
+                return TRUE;
+            }
             if (ht == HTCAPTION) {
                 // The press goes to the app at once (a toolbar button reacts on press). Moving
                 // past the drag threshold releases it in the app and moves the window; a
@@ -840,11 +873,14 @@ struct RootlessCompositor::Impl {
                 gtk_window_set_title(GTK_WINDOW(entry.window), title.c_str());
             }
             entry.visible = desc.visible != 0;
+            const bool moved = entry.bounds.x != desc.bounds.x || entry.bounds.y != desc.bounds.y ||
+                               entry.bounds.width != desc.bounds.width || entry.bounds.height != desc.bounds.height;
             entry.bounds = desc.bounds;
             const auto display = display_rect(entry);
             if (!entry.in_move && !entry.fullscreen && !(display == entry.applied)) apply_rect(entry, display);
+            const bool settled = !entry.in_move && entry.anchor_right;
             if (!entry.in_move) entry.anchor_right = false;   // an edge drag has settled
-            gtk_widget_queue_draw(entry.window);
+            if (moved || settled) gtk_widget_queue_draw(entry.window);
             if (!entry.visible) gtk_widget_hide(entry.window);
             else if (!gtk_widget_get_visible(entry.window)) gtk_widget_show(entry.window);
         }
@@ -866,6 +902,12 @@ struct RootlessCompositor::Impl {
         if (it == windows.end() || !it->second->window) return;
         auto& e = *it->second;
         e.redraw_posted = false;
+        if (e.full_redraw) {
+            e.full_redraw = false;
+            e.damage_x0 = e.damage_y0 = e.damage_x1 = e.damage_y1 = 0;
+            gtk_widget_queue_draw(e.window);
+            return;
+        }
         if (e.damage_x1 <= e.damage_x0 || e.damage_y1 <= e.damage_y0 || !e.surface_w || !e.surface_h) return;
         int cw = 0, ch = 0; client_size(e, cw, ch);
         const auto view = frame_view(e, cw, ch);
@@ -949,20 +991,29 @@ bool RootlessCompositor::start(InputCallbacks callbacks, std::string& err) {
         impl->x11 = GDK_IS_X11_DISPLAY(display);
 #endif
         impl->backend_name = std::string("GTK3/Cairo on ") + (impl->x11 ? "X11" : "Wayland");
+        { std::lock_guard<std::mutex> gate(impl->post_mutex); impl->accepting = true; }
         impl->running.store(true);
         ready.set_value({});
 
         gtk_main();
 
-        // Cleanup remaining windows, then run what is still queued (posted jobs see quitting).
+        // Shutdown: accept no more work, drop pending timers, forget the windows before
+        // destroying them (their last events then find nothing), and run what is still queued
+        // (posted jobs see `quitting` and only free themselves).
+        impl->quitting.store(true);
+        { std::lock_guard<std::mutex> gate(impl->post_mutex); impl->accepting = false; }
+        for (guint id : impl->timers) g_source_remove(id);
+        impl->timers.clear();
+        std::unordered_map<uint64_t, std::unique_ptr<WindowEntry>> closing;
         {
             std::lock_guard<std::recursive_mutex> lock(impl->mutex);
-            for (auto& [id, entry] : impl->windows) if (entry->window) gtk_widget_destroy(entry->window);
-            impl->windows.clear();
+            closing.swap(impl->windows);
             impl->widget_to_id.clear();
-            for (auto& [name, c] : impl->cursors) if (c) g_object_unref(c);
-            impl->cursors.clear();
         }
+        for (auto& [id, entry] : closing) if (entry->window) gtk_widget_destroy(entry->window);
+        closing.clear();
+        for (auto& [name, c] : impl->cursors) if (c) g_object_unref(c);
+        impl->cursors.clear();
         while (g_main_context_iteration(nullptr, FALSE)) {}
         impl->running.store(false);
     });
@@ -1021,6 +1072,7 @@ bool RootlessCompositor::present_bgra_frame(uint64_t window_id, uint32_t width, 
             return false;
         }
         e.surface_w = width; e.surface_h = height;
+        e.full_redraw = true;
         partial = false;
     }
     if (!partial) { dirty_x = 0; dirty_y = 0; dirty_w = width; dirty_h = height; }

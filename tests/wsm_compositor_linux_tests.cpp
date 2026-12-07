@@ -260,7 +260,8 @@ int main() {
     // The yellow button minimizes on the host, without reaching the app.
     caption_result = HTMINBUTTON;
     send_button(win, GDK_BUTTON_PRESS, 1, 30, 15);
-    CHECK(presses == presses_before + 1);
+    send_button(win, GDK_BUTTON_RELEASE, 1, 30, 15);   // its release stays on the host too
+    CHECK(presses == presses_before + 1 && releases == releases_before + 1);
     on_gtk<int>([win] { gtk_window_deiconify(GTK_WINDOW(win)); gtk_window_present(GTK_WINDOW(win)); return 0; });
     caption_result = 0;
 

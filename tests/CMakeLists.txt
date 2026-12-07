@@ -20,7 +20,7 @@ if(LSM_BUILD_COMPOSITOR)
     else()
         # Opens real windows on the desktop; reports SKIP (77) without a display.
         add_executable(wsm_compositor_linux_tests wsm_compositor_linux_tests.cpp)
-        target_link_libraries(wsm_compositor_linux_tests PRIVATE wsm-compositor)
+        target_link_libraries(wsm_compositor_linux_tests PRIVATE wsm-compositor PkgConfig::GTK3)
         add_test(NAME wsm_compositor_linux_tests COMMAND wsm_compositor_linux_tests)
         set_tests_properties(wsm_compositor_linux_tests PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 60)
     endif()

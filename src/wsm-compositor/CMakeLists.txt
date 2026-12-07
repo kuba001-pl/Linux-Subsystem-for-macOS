@@ -11,18 +11,14 @@ if(WIN32)
         user32
     )
 else()
-    pkg_check_modules(GTK3 REQUIRED IMPORTED_TARGET gtk+-3.0)
+    pkg_check_modules(GTK3 REQUIRED IMPORTED_TARGET GLOBAL gtk+-3.0)
     pkg_check_modules(X11 REQUIRED IMPORTED_TARGET x11)
     add_library(wsm-compositor STATIC
         src/compositor_linux.cpp
         src/keycodes.cpp
     )
-    target_link_libraries(wsm-compositor PUBLIC
-        wsm-proto
-        Threads::Threads
-        PkgConfig::GTK3
-        PkgConfig::X11
-    )
+    target_link_libraries(wsm-compositor PUBLIC wsm-proto Threads::Threads)
+    target_link_libraries(wsm-compositor PRIVATE PkgConfig::GTK3 PkgConfig::X11)
 endif()
 
 target_include_directories(wsm-compositor PUBLIC
