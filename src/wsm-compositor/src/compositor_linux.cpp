@@ -110,6 +110,7 @@ struct WindowEntry {
     bool iconified = false;
     bool fullscreen = false;     // as requested; the window manager confirms asynchronously
     int fullscreen_requests = 0; // our requests the window manager has not confirmed yet
+    int64_t fullscreen_settle_until_ms = 0;   // ...given up on after this (ignored or coalesced)
     bool in_move = false;        // the user is moving or sizing it: runtime geometry waits
     int sizing_edge = 0;         // WMSZ_* while the user drags an edge, else 0
     bool anchor_right = false;   // left-edge drag: content stays aligned to the right edge
@@ -307,6 +308,19 @@ struct RootlessCompositor::Impl {
 
     // The runtime makes the Mac window fill its screen while the host window is fullscreen and
     // puts it back afterwards. Told outside the lock: the runtime answers by moving windows.
+    static int64_t now_ms() {
+        return std::chrono::duration_cast<std::chrono::milliseconds>(
+            std::chrono::steady_clock::now().time_since_epoch()).count();
+    }
+
+    // Whether the desktop is still carrying out our fullscreen requests. A request it ignores (no
+    // window manager) or merges with the next one never gets its own answer: after a short while
+    // stop waiting, or moves and sizes would never be reported again.
+    static bool fullscreen_settling(WindowEntry& e) {
+        if (e.fullscreen_requests > 0 && now_ms() >= e.fullscreen_settle_until_ms) e.fullscreen_requests = 0;
+        return e.fullscreen_requests > 0;
+    }
+
     // `request`: ask the desktop for it (false when following a change the desktop made).
     void toggle_fullscreen(uint64_t wid, bool request = true) {
         bool now = false;
@@ -316,7 +330,11 @@ struct RootlessCompositor::Impl {
             if (it == windows.end() || it->second->menu || !it->second->window) return;
             auto& entry = *it->second;
             GtkWindow* win = GTK_WINDOW(entry.window);
-            if (request) entry.fullscreen_requests++;
+            if (request) {
+                fullscreen_settling(entry);
+                entry.fullscreen_requests++;
+                entry.fullscreen_settle_until_ms = now_ms() + 1500;
+            }
             if (!entry.fullscreen) {
                 entry.restored = entry.have_host ? entry.host : display_rect(entry);
                 entry.fullscreen = true;
@@ -501,7 +519,7 @@ struct RootlessCompositor::Impl {
           // The desktop took the window out of (or into) fullscreen itself: follow it.
           if (ev->changed_mask & GDK_WINDOW_STATE_FULLSCREEN) {
               const bool fs = (ev->new_window_state & GDK_WINDOW_STATE_FULLSCREEN) != 0;
-              if (e->fullscreen_requests > 0) e->fullscreen_requests--;   // one of ours landed
+              if (fullscreen_settling(*e)) e->fullscreen_requests--;   // one of ours landed
               else desktop_toggled = fs != e->fullscreen && !e->menu;
           } }
         if (desktop_toggled) self->toggle_fullscreen(wid, false);
@@ -532,17 +550,16 @@ struct RootlessCompositor::Impl {
             // Sizes the desktop chose itself (tiling, maximize, snapping) go to the runtime,
             // which resizes the Mac window to match. Not our own requests, not an edge drag
             // (its own path), not fullscreen. Each imposed size is reported once.
+            // Never while the desktop is still carrying out a fullscreen change (its in-between
+            // sizes are not the user's), nor a Move during an edge drag (the runtime's resize
+            // follows the edge from the position the drag started at).
+            const bool settling = fullscreen_settling(*e);
             const bool own = r.w == e->applied.w && r.h == e->applied.h;
-            if (!first && !own && !e->in_move && !e->fullscreen && !e->menu && !e->iconified &&
+            if (!first && !own && !settling && !e->in_move && !e->fullscreen && !e->menu && !e->iconified &&
                 (r.w != e->reported_w || r.h != e->reported_h)) {
                 report_size = true;
                 e->reported_w = r.w; e->reported_h = r.h;
             }
-            // Never while the desktop is still carrying out a fullscreen change (its in-between
-            // sizes are not the user's), nor during an edge drag (the runtime's resize follows
-            // the edge from the position the drag started at).
-            const bool settling = e->fullscreen_requests > 0;
-            if (settling) report_size = false;
             report_move = self->x11 && !first && !settling && !e->sizing_edge && !e->fullscreen && !e->menu &&
                           (r.x != before.x || r.y != before.y);
             if (report_size || report_move || edge) gtk_widget_queue_draw(w);
@@ -565,7 +582,7 @@ struct RootlessCompositor::Impl {
             auto* e = self->entry_of(w);
             if (!e) return FALSE;
             wid = e->window_id;
-            if (e->caption_pressed && !(ev->state & GDK_BUTTON1_MASK)) e->caption_pressed = false;   // release lost
+            if (!(ev->state & GDK_BUTTON1_MASK)) e->caption_pressed = e->swallow_left_release = false;   // release lost
             if (e->caption_pressed) {
                 // Past the drag threshold: the press becomes a native window move.
                 int threshold = 8;
@@ -638,6 +655,7 @@ struct RootlessCompositor::Impl {
                 clicks = e->click_count = again ? 2 : 1;
                 e->last_click_button = button; e->last_click_time = ev->time;
                 e->last_click_x = ev->x; e->last_click_y = ev->y;
+                if (button == 0) e->swallow_left_release = false;   // a new press: any old one is over
                 if (popup && button == 0) edge = self->edge_at(*e, ev->x, ev->y);
                 if (edge) {
                     e->in_move = true;
