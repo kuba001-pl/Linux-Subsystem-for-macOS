@@ -279,15 +279,6 @@ void close_proc(Proc& p) {
 }
 #endif
 
-#ifndef _WIN32
-[[maybe_unused]] uint64_t fnv1a(const uint8_t* d, size_t n, uint64_t h);   // no caller left (Windows' either)
-#endif
-uint64_t fnv1a(const uint8_t* d, size_t n, uint64_t h = 1469598103934665603ull) {
-    // Sampled hash: every 7th byte is enough to notice a changed frame and keeps it cheap.
-    for (size_t i = 0; i < n; i += 7) { h ^= d[i]; h *= 1099511628211ull; }
-    return h;
-}
-
 } // namespace
 
 WindowStreamer::WindowStreamer(compositor::RootlessCompositor& compositor, std::string wsm_root)

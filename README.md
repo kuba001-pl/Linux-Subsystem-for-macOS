@@ -245,7 +245,8 @@ The macOS runtime needs to start after a full shutdown. Opening an app while it 
 On Linux: install the packages `scripts/install.sh` lists for your distribution (or run it with
 `--dry-run` to see them), then `scripts/check.sh -DLSM_BUILD_RUNTIME=ON` configures, builds and runs
 the tests (the compositor test opens real windows briefly). Platform code sits in `#ifdef _WIN32`
-islands or `*_linux.cpp` files beside the Windows code, which is unchanged.
+islands or `*_linux.cpp` files beside the Windows code, whose behaviour is unchanged (Windows-style
+path literals go through `wsm::host_path`, the same string on Windows).
 
 On Windows, the native components use C++20, CMake, MSVC and WebView2. Extract the Microsoft.Web.WebView2 SDK into `third_party/webview2`, or configure `-DWSM_WEBVIEW2_DIR=<SDK directory>`. The Windows CI workflow documents a pinned SDK version and builds the native targets with selected headless tests. Release packaging additionally needs the prepared runtime binaries and firmware; CI does not prove that real macOS installation or app/device workflows work.
 

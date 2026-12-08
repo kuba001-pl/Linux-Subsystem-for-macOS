@@ -408,8 +408,10 @@ int run_process(const std::vector<std::string>& args, std::string* output, int t
     o.capture_output = output != nullptr;
     ChildProcess child;
     if (!child.spawn(args, o)) return -1;
+    // One deadline for reading and exiting together.
+    const auto deadline = Clock::now() + std::chrono::milliseconds(timeout_ms < 0 ? 0 : timeout_ms);
     if (output) child.read_all(*output, timeout_ms);
-    if (!child.wait(timeout_ms)) {
+    if (!child.wait(timeout_ms < 0 ? -1 : ms_left(deadline))) {
         child.kill(SIGKILL);
         child.wait();
         return -1;

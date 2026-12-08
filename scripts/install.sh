@@ -6,7 +6,8 @@
 # 1. Installs the build and runtime packages (pacman on Arch/CachyOS, apt on Debian/Ubuntu, dnf on
 #    Fedora; through sudo, which asks for your password). --no-deps skips this step.
 # 2. Builds LSM (CMake + Ninja) and installs lsm, lsmd, lsmlaunch and LsmManager into
-#    <prefix>/bin (default ~/.local/bin), LSM's icon and its app-menu entry under <prefix>/share.
+#    <prefix>/bin (default ~/.local/bin), with WSM's names (wsm, wsmd, wsmlaunch) linked to them,
+#    LSM's icon and its app-menu entry under <prefix>/share.
 # 3. Puts the manager UI and the guest scripts in LSM's data root (default ~/.local/share/lsm),
 #    where macOS, its disk and LSM's settings live. Reinstalling keeps all of that.
 # 4. Builds reims-ctl, the tool that downloads macOS from Apple and runs it, with its QEMU and
@@ -86,20 +87,20 @@ if [[ $DEPS == 1 ]]; then
       say "Installing packages with pacman"
       run sudo pacman -S --needed $([[ $YES == 1 ]] && echo --noconfirm) \
         base-devel git cmake ninja pkgconf gtk3 webkit2gtk-4.1 libayatana-appindicator curl openssl \
-        openssh 7zip wl-clipboard xclip libnotify desktop-file-utils ;;
+        openssh 7zip wl-clipboard xclip libnotify zenity desktop-file-utils ;;
     apt)
       say "Installing packages with apt"
       run sudo apt-get update
       run sudo apt-get install $([[ $YES == 1 ]] && echo -y) \
         build-essential git cmake ninja-build pkg-config libgtk-3-dev libwebkit2gtk-4.1-dev \
         libayatana-appindicator3-dev libcurl4-openssl-dev libssl-dev openssh-client p7zip-full \
-        wl-clipboard xclip libnotify-bin desktop-file-utils ;;
+        wl-clipboard xclip libnotify-bin zenity desktop-file-utils ;;
     dnf)
       say "Installing packages with dnf"
       run sudo dnf install $([[ $YES == 1 ]] && echo -y) \
         gcc-c++ git cmake ninja-build pkgconf-pkg-config gtk3-devel webkit2gtk4.1-devel \
         libayatana-appindicator-gtk3-devel libcurl-devel openssl-devel openssh-clients 7zip \
-        wl-clipboard xclip libnotify desktop-file-utils ;;
+        wl-clipboard xclip libnotify zenity desktop-file-utils ;;
     *)
       die "this distribution isn't one install.sh knows (Arch/CachyOS, Debian/Ubuntu, Fedora). Install the
 packages README.md lists for building LSM yourself, then run: scripts/install.sh --no-deps" ;;
@@ -126,6 +127,15 @@ say "Installing LSM's programs into $PREFIX/bin"
 run install -d "$PREFIX/bin"
 for prog in lsm lsmd lsmlaunch LsmManager; do
   run install -m 0755 "$BUILD_DIR/bin/$prog" "$PREFIX/bin/$prog"
+done
+# WSM's names for the same programs, for scripts written for WSM (never over a file of another program).
+for pair in wsm:lsm wsmd:lsmd wsmlaunch:lsmlaunch; do
+  alias=${pair%%:*} target=${pair#*:}
+  if [[ -e "$PREFIX/bin/$alias" && ! -L "$PREFIX/bin/$alias" ]]; then
+    warn "$PREFIX/bin/$alias exists and isn't LSM's: left alone"
+  else
+    run ln -sfn "$target" "$PREFIX/bin/$alias"
+  fi
 done
 
 for size in 16 24 32 48 64 128 256; do

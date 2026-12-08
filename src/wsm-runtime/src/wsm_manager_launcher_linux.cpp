@@ -18,6 +18,8 @@
 #include <sys/time.h>
 
 #include <atomic>
+#include <chrono>
+#include <cstdio>
 #include <filesystem>
 #include <memory>
 #include <string>
@@ -29,6 +31,7 @@ constexpr int kPort = 17421;
 const std::string kOrigin = "http://127.0.0.1:17421/";
 
 WebKitWebView* g_view = nullptr;
+const auto g_started = std::chrono::steady_clock::now();   // for the cold-start time in the log
 std::atomic<bool> g_password_busy{false};
 
 std::string json_string(const std::string& value) {
@@ -293,6 +296,14 @@ void activate(GtkApplication* app, gpointer user_data) {
     // A password result can arrive after the window closed: it then finds no page to tell.
     g_signal_connect(g_view, "destroy", G_CALLBACK(+[](GtkWidget*, gpointer) { g_view = nullptr; }), nullptr);
     g_signal_connect(g_view, "drag-data-received", G_CALLBACK(on_drag_data_received), nullptr);
+    // Cold start, process start to the page loaded (LSM's budget: under 2 s), on stderr once.
+    g_signal_connect(g_view, "load-changed", G_CALLBACK(+[](WebKitWebView*, WebKitLoadEvent event, gpointer) {
+        static bool reported = false;
+        if (event != WEBKIT_LOAD_FINISHED || reported) return;
+        reported = true;
+        const auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - g_started).count();
+        std::fprintf(stderr, "[LsmManager] page ready %lld ms after start\n", static_cast<long long>(ms));
+    }), nullptr);
 
     gtk_container_add(GTK_CONTAINER(window), GTK_WIDGET(g_view));
     gtk_widget_show_all(window);
@@ -307,19 +318,29 @@ void activate(GtkApplication* app, gpointer user_data) {
 } // namespace
 
 int main(int argc, char** argv) {
-    bool settings = false;
-    for (int i = 1; i < argc; ++i) if (std::string(argv[i]) == "--settings") settings = true;
     g_set_prgname("lsm");   // WM_CLASS on X11 (the menu entry's StartupWMClass); Wayland uses the app id below
     ensure_lsmd_running();
-    // One LSM window: a second start raises the first.
-    GtkApplication* app = gtk_application_new("io.github.lsm.Manager", G_APPLICATION_DEFAULT_FLAGS);
-    g_signal_connect(app, "activate", G_CALLBACK(+[](GtkApplication* a, gpointer s) {
-        if (GList* windows = gtk_application_get_windows(a)) { gtk_window_present(GTK_WINDOW(windows->data)); return; }
+    // One LSM window: a second start (from the menu, or its "LSM Settings" action) reaches the
+    // first through GApplication, which hands it this command line.
+    GtkApplication* app = gtk_application_new("io.github.lsm.Manager", G_APPLICATION_HANDLES_COMMAND_LINE);
+    g_signal_connect(app, "command-line", G_CALLBACK(+[](GApplication* a, GApplicationCommandLine* cl, gpointer) -> int {
+        int n = 0;
+        gchar** args = g_application_command_line_get_arguments(cl, &n);
+        bool settings = false;
+        for (int i = 1; i < n; ++i) if (std::string(args[i]) == "--settings") settings = true;
+        g_strfreev(args);
+        if (GList* windows = gtk_application_get_windows(GTK_APPLICATION(a))) {
+            gtk_window_present(GTK_WINDOW(windows->data));
+            if (settings && g_view && trusted_page(g_view))
+                webkit_web_view_evaluate_javascript(g_view, "typeof setSettings === 'function' && setSettings(true);", -1,
+                                                    nullptr, nullptr, nullptr, nullptr, nullptr);
+            return 0;
+        }
         g_object_set(gtk_settings_get_default(), "gtk-application-prefer-dark-theme", TRUE, nullptr);
-        activate(a, s);
-    }), GINT_TO_POINTER(settings ? 1 : 0));
-    char* app_argv[] = {argv[0], nullptr};   // our own flags are handled above
-    const int status = g_application_run(G_APPLICATION(app), 1, app_argv);
+        activate(GTK_APPLICATION(a), GINT_TO_POINTER(settings ? 1 : 0));
+        return 0;
+    }), nullptr);
+    const int status = g_application_run(G_APPLICATION(app), argc, argv);
     g_object_unref(app);
     return status;
 }

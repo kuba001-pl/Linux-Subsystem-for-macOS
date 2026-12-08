@@ -151,7 +151,7 @@ std::string mount_point_of(const std::string& path) {
 
 // The desktop's own file chooser: kdialog (KDE, first on Plasma) or zenity (GTK), whichever is
 // installed, started directly. Empty when cancelled; empty with `err` set when none could be
-// shown, so the UI can say to choose the file in LSM Manager instead.
+// shown, with what to do about it.
 std::string run_file_chooser(bool folder, const std::string& title, std::string& err) {
     const std::string start = wsm::get_env("HOME").empty() ? std::string("/") : wsm::get_env("HOME") + "/";
     std::vector<std::string> kdialog = {"kdialog", "--title", title};
@@ -180,10 +180,17 @@ std::string run_file_chooser(bool folder, const std::string& title, std::string&
         if (rc == 1) { err.clear(); return {}; }   // cancelled
         err = args.front() + " couldn't show a file chooser (exit code " + std::to_string(rc) + ").";
     }
-    if (!found) err = "No file chooser is installed (zenity or kdialog).";
-    err += folder ? " Choose the folder in LSM Manager instead." : " Choose the file in LSM Manager instead.";
+    if (!found) err = "LSM needs zenity (or kdialog on KDE) to show a file chooser: install it with your package manager.";
+    if (!folder) err += " You can also drop the file on the LSM window.";
     return {};
 }
+#endif
+
+// The product's name in what the user reads (WSM on Windows, LSM on Linux).
+#ifdef _WIN32
+const std::string kBrand = "WSM";
+#else
+const std::string kBrand = "LSM";
 #endif
 
 std::string read_file_text(const std::string& path) {
@@ -329,7 +336,11 @@ std::string http_response(int code, const std::string& status, const std::string
     std::ostringstream oss;
     oss << "HTTP/1.1 " << code << " " << status << "\r\n"
         << "Content-Type: " << content_type << "\r\n"
+#ifdef _WIN32
         << "Access-Control-Allow-Origin: *\r\n"
+#else
+        << "Access-Control-Allow-Origin: http://127.0.0.1:17421\r\n"   // the manager page only
+#endif
         << "Access-Control-Allow-Methods: GET, POST, DELETE, OPTIONS\r\n"
         << "Access-Control-Allow-Headers: Content-Type\r\n"
         << "Content-Length: " << body.size() << "\r\n"
@@ -337,6 +348,41 @@ std::string http_response(int code, const std::string& status, const std::string
         << body;
     return oss.str();
 }
+
+#ifndef _WIN32
+// A request header's value ("" when absent), names matched without regard to case.
+std::string header_of(const std::string& req, const std::string& name) {
+    std::istringstream lines(req);
+    std::string line;
+    std::getline(lines, line);   // the request line
+    while (std::getline(lines, line) && line != "\r" && !line.empty()) {
+        const auto colon = line.find(':');
+        if (colon == std::string::npos || colon != name.size()) continue;
+        bool same = true;
+        for (size_t i = 0; i < colon && same; ++i)
+            same = std::tolower(static_cast<unsigned char>(line[i])) == std::tolower(static_cast<unsigned char>(name[i]));
+        if (!same) continue;
+        std::string v = line.substr(colon + 1);
+        while (!v.empty() && (v.front() == ' ' || v.front() == '\t')) v.erase(v.begin());
+        while (!v.empty() && (v.back() == '\r' || v.back() == ' ')) v.pop_back();
+        return v;
+    }
+    return {};
+}
+
+// Only this computer's own callers: the manager page, LsmManager, lsm and lsmlaunch. A web page
+// the user visits can reach 127.0.0.1 too: its requests carry another Origin (refused for
+// anything but reading), and a DNS-rebinding page carries its own Host (refused outright).
+bool local_caller(const std::string& req, const std::string& method) {
+    const std::string host = header_of(req, "Host");
+    const bool host_ok = host.empty() || host == "127.0.0.1" || host == "127.0.0.1:17421" ||
+                         host == "localhost" || host == "localhost:17421";
+    if (!host_ok) return false;
+    const std::string origin = header_of(req, "Origin");
+    if (origin.empty() || method == "GET" || method == "HEAD") return true;
+    return origin == "http://127.0.0.1:17421" || origin == "http://localhost:17421";
+}
+#endif
 
 std::string url_decode(const std::string& s) {
     std::string out;
@@ -386,7 +432,7 @@ bool export_diagnostics(const std::string& root, std::string& out_path) {
     };
     std::ostringstream r;
 #ifdef _WIN32
-    r << "WSM diagnostic report\n\n";
+    r << kBrand << " diagnostic report\n\n";
 #else
     r << "LSM diagnostic report\n\n";
 #endif
@@ -1532,6 +1578,11 @@ int main() {
         std::string resp;
         std::lock_guard<std::mutex> lock(api_mutex);
 
+#ifndef _WIN32
+        if (!local_caller(req, method)) {
+            resp = http_response(403, "Forbidden", "{\"ok\":false,\"error\":\"Only LSM on this computer can use this.\"}");
+        } else
+#endif
         if (method == "OPTIONS") {
             resp = http_response(204, "No Content", "");
         } else if (method == "GET" && (path == "/" || path == "/index.html")) {
@@ -1712,8 +1763,15 @@ int main() {
             bool safe_id = !id.empty() && id.size() < 200;
             for (char c : id) safe_id &= std::isalnum(static_cast<unsigned char>(c)) || c == '.' || c == '-' || c == '_';
             if (png.empty() && safe_id) png = read_file_text(wsm_root + wsm::host_path("\\runtime\\apps\\icons\\system\\") + id + ".png");
+#ifdef _WIN32
             resp = png.empty() ? http_response(404, "Not Found", "", "text/plain")
                                : http_response(200, "OK", png, "image/png");
+#else
+            // No icon yet (macOS renders them during setup): nothing to show, which the page
+            // answers with the app's initials. Not a 404, which every console reports as an error.
+            resp = png.empty() ? http_response(204, "No Content", "", "image/png")
+                               : http_response(200, "OK", png, "image/png");
+#endif
         } else if (method == "POST" && path == "/api/diagnostics/export") {
             std::string out;
             bool ok = export_diagnostics(wsm_root, out);
@@ -1937,7 +1995,13 @@ int main() {
             }
 #endif
             // Linux: nothing is installed from here (the person runs the installer), so macOS stays up.
+#ifdef _WIN32
             if (upd_err.empty() && updater.install(upd_err)) resp = http_response(200, "OK", "{\"ok\":true}");
+#else
+            // Linux: the release page opened; `upd_err` holds the next steps for the page.
+            if (upd_err.empty() && updater.install(upd_err))
+                resp = http_response(200, "OK", "{\"ok\":true,\"hint\":\"" + json_escape_str(upd_err) + "\"}");
+#endif
             else resp = http_response(409, "Conflict", "{\"ok\":false,\"error\":\"" + json_escape_str(upd_err) + "\"}");
         } else if (method == "POST" && path == "/api/vm/compact") {
             // Settings > Free up space: done the next time no Mac app is open for a few minutes.
@@ -2114,7 +2178,11 @@ int main() {
             // Finder at the Windows drives inside macOS (~/Windows/C, ~/Windows/D ...).
             std::string start_err;
             if (!share.enabled()) {
+#ifdef _WIN32
                 resp = http_response(409, "Conflict", "{\"ok\":false,\"error\":\"Turn on Windows drives in macOS first.\"}");
+#else
+                resp = http_response(409, "Conflict", "{\"ok\":false,\"error\":\"Turn on Linux files in macOS first.\"}");
+#endif
             } else if (!runtime.ensure_running(start_err)) {
                 resp = http_response(409, "Conflict", "{\"ok\":false,\"error\":\"" + json_escape_str(start_err) + "\"}");
             } else {
@@ -2205,9 +2273,9 @@ int main() {
                 const std::string detail = r.find(' ') == std::string::npos ? "" : r.substr(r.find(' ') + 1);
                 std::string msg;
                 if (reason == "running") msg = detail == "menu-bar" ? info.name + " is running in the macOS menu bar (it has no window)." : "";
-                else if (reason == "arm64") msg = info.name + " is built only for Apple silicon Macs and can't run in WSM's macOS.";
-                else if (reason == "needs-macos") msg = info.name + " needs a newer macOS (" + detail.substr(0, detail.find(' ')) + ") than WSM's runtime has.";
-                else if (reason == "crashed") msg = info.name + " quit while starting (" + detail + "). It may need hardware or a macOS feature WSM's runtime doesn't have.";
+                else if (reason == "arm64") msg = info.name + " is built only for Apple silicon Macs and can't run in " + kBrand + "'s macOS.";
+                else if (reason == "needs-macos") msg = info.name + " needs a newer macOS (" + detail.substr(0, detail.find(' ')) + ") than " + kBrand + "'s runtime has.";
+                else if (reason == "crashed") msg = info.name + " quit while starting (" + detail + "). It may need hardware or a macOS feature " + kBrand + "'s runtime doesn't have.";
                 else if (reason == "damaged") msg = info.name + " looks damaged (" + detail + "). Try adding it again from a fresh download.";
                 else if (reason == "missing") msg = info.name + " is no longer installed in macOS. Add it again.";
                 else if (reason == "unknown") msg = info.name + " didn't open a window. It may still be starting; try opening it again.";
@@ -2250,7 +2318,7 @@ int main() {
             uint64_t job = installer.start_builtin(app, true);
             resp = http_response(job ? 200 : 409, job ? "OK" : "Conflict",
                                  job ? "{\"ok\":true,\"job\":" + std::to_string(job) + "}"
-                                     : std::string("{\"ok\":false,\"error\":\"WSM is busy adding another app. Try again when it finishes.\"}"));
+                                     : std::string("{\"ok\":false,\"error\":\"" + kBrand + " is busy adding another app. Try again when it finishes.\"}"));
         } else if (method == "GET" && path == "/api/apps/install/status") {
             resp = http_response(200, "OK", installer.status_json());
         } else if (method == "GET" && path == "/api/stream/status") {

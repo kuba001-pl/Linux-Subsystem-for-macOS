@@ -103,6 +103,7 @@ inline std::string ssh_private_key_path(const std::string& root) {
 #include <iterator>
 #include <sstream>
 #include <string>
+#include <thread>
 
 namespace wsm::runtime {
 // Restrict a file (0600) or directory (0700) to the current user, and check it took: some
@@ -136,7 +137,9 @@ inline std::string ssh_private_key_path_impl(const std::string& root, bool force
     if (ec || !restrict_to_current_account(dir, true)) return {};
     const fs::path copy = dir / "id_ed25519";
     if (same_key_contents(key, copy) && restrict_to_current_account(copy)) return copy.string();
-    const fs::path temp = dir / ("key-" + std::to_string(::getpid()) + ".tmp");
+    // Per process and thread, as on Windows: two daemon threads never write the same file.
+    const fs::path temp = dir / ("key-" + std::to_string(::getpid()) + "-" +
+                                 std::to_string(std::hash<std::thread::id>{}(std::this_thread::get_id())) + ".tmp");
     fs::remove(temp, ec);
     if (!fs::copy_file(key, temp, ec) || !restrict_to_current_account(temp)) { fs::remove(temp, ec); return {}; }
     fs::rename(temp, copy, ec);

@@ -315,7 +315,7 @@ async function openApp(app) {
 // ---------- installing ----------
 async function addApp() {
   const pick = await api("/api/dialog/pick-app", { method: "POST" });
-  if (!pick.ok) return;
+  if (!pick.ok) { if (pick.error) toast(pick.error, "bad"); return; }
   installFile(pick.path);
 }
 
@@ -572,7 +572,8 @@ $("update-action").onclick = async () => {
   if (updateState?.available && ON_LINUX) {
     // Linux: the release page opens and the answer says how to install it (LSM installs nothing).
     const r = await api("/api/update/install", { method: "POST" });
-    toast(r.error || "The release page is open in your browser.");
+    if (r.ok) { toast("The release page is open in your browser."); $("update-note").textContent = r.hint; return; }
+    toast(r.error || "The release page couldn't be opened.", "bad");
   } else if (updateState?.available) {
     if (!confirm(`Install ${HOST.brand} ${updateState.latest} now? macOS shuts down and ${HOST.brand} closes during the update. Save your work in Mac apps first.`)) return;
     $("update-action").disabled = true;

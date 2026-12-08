@@ -1,4 +1,5 @@
 #include "wsm/services.hpp"
+#include "wsm/paths.hpp"
 #include "wsm/posix_process.hpp"
 
 #include <unistd.h>
@@ -18,23 +19,7 @@ namespace {
 
 using wsm::core::run_capture;
 
-bool cmd_exists(const char* name) {
-    const char* path_env = std::getenv("PATH");
-    if (!path_env) path_env = "/usr/local/bin:/usr/bin:/bin";
-    std::string path_str(path_env);
-    size_t pos = 0;
-    while (pos <= path_str.size()) {
-        size_t colon = path_str.find(':', pos);
-        std::string dir = (colon == std::string::npos) ? path_str.substr(pos) : path_str.substr(pos, colon - pos);
-        if (!dir.empty()) {
-            std::string full = dir + "/" + name;
-            if (access(full.c_str(), X_OK) == 0) return true;
-        }
-        if (colon == std::string::npos) break;
-        pos = colon + 1;
-    }
-    return false;
-}
+bool cmd_exists(const char* name) { return !wsm::core::find_executable_in_path(name).empty(); }
 
 bool is_wayland_session() {
     const char* wd = std::getenv("WAYLAND_DISPLAY");

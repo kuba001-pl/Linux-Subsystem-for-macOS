@@ -465,22 +465,21 @@ bool Updater::install(std::string& error) {
 #else
     // Linux: LSM never downloads or runs an installer. Updating means installing the new release
     // the way LSM was installed, which is the person's own step: the release page opens in the
-    // browser and the answer says what to do. Nothing was installed, so this returns false.
-    error = "LSM " + s.latest + " is available. LSM doesn't install updates by itself on Linux: quit LSM, get the "
-            "new release from " + kReleasePage + " and run scripts/install.sh in it. The macOS runtime, apps and "
-            "settings stay.";
+    // browser. True when it opened, with what to do next in `error` (a hint then, not an error).
+    const std::string steps = "Quit LSM, then run scripts/install.sh from LSM " + s.latest +
+                              ". The macOS runtime, apps and settings stay.";
     if (const std::string opener = wsm::core::find_executable_in_path("xdg-open"); !opener.empty()) {
         wsm::core::SpawnOptions options;
         options.owned = false;   // the browser outlives lsmd
         wsm::core::ChildProcess browser;
         if (browser.spawn({opener, kReleasePage}, options)) {
-            error = "The release page opens in your browser. " + error;
             // Reaped off lsmd's request thread: xdg-open can take seconds (or stay, as the browser).
             std::thread([b = std::move(browser)]() mutable { b.wait(); }).detach();
+            error = steps;
+            return true;
         }
     }
-    std::lock_guard<std::mutex> l(mu_);
-    st_.error = error;
+    error = "Get LSM " + s.latest + " from " + kReleasePage + ". " + steps;
     return false;
 #endif
 }
