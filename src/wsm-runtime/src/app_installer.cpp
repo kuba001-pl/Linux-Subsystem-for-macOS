@@ -309,10 +309,12 @@ void AppInstaller::run(uint64_t, std::string path, bool open_after, bool builtin
     const fs::path staging_dir = fs::path(root_) / "cache" / "tmp" / "wsm-import";
     fs::create_directories(staging_dir, ec);
     if (fs::is_directory(source, ec)) {
+        fs::path folder = source;   // "MyApp.app/" (tab completion) names the same folder
+        while (folder.filename().empty() && folder.has_parent_path() && folder != folder.root_path()) folder = folder.parent_path();
         const fs::path pack = staging_dir / ("wsm-pack-" + std::to_string(wsm::tick_ms()) + ".tar");
         const std::string tar = wsm::core::find_executable_in_path("tar");
-        if (tar.empty() || wsm::core::run_process({tar, "-cf", pack.string(), "-C", source.parent_path().string(), "--",
-                                                   source.filename().string()}, nullptr, 10 * 60 * 1000) != 0) {
+        if (tar.empty() || wsm::core::run_process({tar, "-cf", pack.string(), "-C", folder.parent_path().string(), "--",
+                                                   folder.filename().string()}, nullptr, 10 * 60 * 1000) != 0) {
             fs::remove(pack, ec);
             fail("The app folder couldn't be packed for copying."); return;
         }

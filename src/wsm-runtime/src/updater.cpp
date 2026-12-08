@@ -10,6 +10,7 @@
 #include "wsm/paths.hpp"
 #include "wsm/posix_process.hpp"
 #include <curl/curl.h>
+#include <thread>
 #endif
 
 #include <algorithm>
@@ -472,8 +473,11 @@ bool Updater::install(std::string& error) {
         wsm::core::SpawnOptions options;
         options.owned = false;   // the browser outlives lsmd
         wsm::core::ChildProcess browser;
-        if (browser.spawn({opener, kReleasePage}, options) && (!browser.wait(5000) || browser.exit_code() == 0))
-            error = "The release page is open in your browser. " + error;
+        if (browser.spawn({opener, kReleasePage}, options)) {
+            error = "The release page opens in your browser. " + error;
+            // Reaped off lsmd's request thread: xdg-open can take seconds (or stay, as the browser).
+            std::thread([b = std::move(browser)]() mutable { b.wait(); }).detach();
+        }
     }
     std::lock_guard<std::mutex> l(mu_);
     st_.error = error;

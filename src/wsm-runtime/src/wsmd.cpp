@@ -52,6 +52,7 @@
 
 #include <fcntl.h>
 #include <pwd.h>
+#include <sys/stat.h>
 #include <signal.h>
 #include <sys/select.h>
 #include <sys/utsname.h>
@@ -1036,8 +1037,23 @@ int main() {
             share_token.clear();
             for (int i = 0; i < 32; ++i) share_token.push_back(hex[rd() % 16]);
             std::filesystem::create_directories(wsm_root + wsm::host_path("\\runtime\\config"));
+#ifdef _WIN32
             std::ofstream(share_token_file, std::ios::trunc) << share_token << "\n";
+#else
+            // The share's only key: this user's alone (0600), whatever the folder allows.
+            const int fd = ::open(share_token_file.c_str(), O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0600);
+            if (fd >= 0) {
+                const std::string line = share_token + "\n";
+                ::fchmod(fd, 0600);
+                if (::write(fd, line.data(), line.size()) != static_cast<ssize_t>(line.size()))
+                    std::fprintf(stderr, "[wsmd] couldn't save the share token\n");
+                ::close(fd);
+            }
+#endif
         }
+#ifndef _WIN32
+        ::chmod(share_token_file.c_str(), 0600);   // a token saved before this was 0644
+#endif
     }
     wsm::runtime::WebDavServer share(17422, share_token);
     const std::string share_off_file = wsm_root + wsm::host_path("\\runtime\\config\\share-off");
@@ -1345,7 +1361,11 @@ int main() {
         shared_folders.add_mapping({"default", wsm::core::resolve_wsm_root() + wsm::host_path("\\runtime\\shared"), "/Volumes/WSM-Shared", false}, sf_err);
     }
 
+#ifdef _WIN32
     SOCKET listen_sock = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+#else
+    SOCKET listen_sock = socket(AF_INET, SOCK_STREAM | SOCK_CLOEXEC, IPPROTO_TCP);
+#endif
     if (listen_sock == INVALID_SOCKET) {
         std::cerr << "[wsmd] Failed to create listen socket\n";
         return 1;

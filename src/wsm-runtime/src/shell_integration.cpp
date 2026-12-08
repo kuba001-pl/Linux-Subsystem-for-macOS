@@ -307,7 +307,8 @@ constexpr const char* kInstallerEntry = "lsm-installer.desktop";
 
 // Bundle identifiers are reverse-DNS names; anything else can't become a file name safely.
 bool safe_bundle_id(const std::string& id) {
-    if (id.empty() || id.size() > 200 || id[0] == '.') return false;
+    // Starting with a letter or digit: never "." (hidden files) or "-" (an option to lsmlaunch).
+    if (id.empty() || id.size() > 200 || !std::isalnum(static_cast<unsigned char>(id[0]))) return false;
     for (unsigned char c : id)
         if (!std::isalnum(c) && c != '.' && c != '-' && c != '_') return false;
     return true;

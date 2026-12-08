@@ -106,7 +106,11 @@ void GuestBridge::io_loop() {
     std::vector<uint8_t> payload;
 
     while (running_.load()) {
+#ifdef _WIN32
         SOCKET s = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+#else
+        SOCKET s = socket(AF_INET, SOCK_STREAM | SOCK_CLOEXEC, IPPROTO_TCP);
+#endif
         if (s == INVALID_SOCKET) {
             wsm::sleep_ms(500);
             continue;

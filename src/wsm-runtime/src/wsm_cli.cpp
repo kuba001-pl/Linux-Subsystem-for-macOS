@@ -34,7 +34,7 @@ static void print_usage() {
               << "  lsm import <path>       Import a macOS .app/.dmg/.pkg and add it to the applications menu\n"
               << "  lsm open <path>         Handle a .dmg/.pkg/.app opened from the file manager\n"
               << "  lsm launch <bundle_id>  Auto-start the LSM runtime and launch a registered macOS app\n"
-              << "  lsm register-shell      Register LSM as the handler of .dmg, .pkg and .app files\n"
+              << "  lsm register-shell      Register LSM as the handler of .dmg and .pkg files\n"
               << "  lsm bench               Measure the compositor's full-frame & dirty-rect latency\n"
               << "  lsm compositor-verify   Verify the rootless compositor shows a window\n"
               << "  lsm audio-verify        Verify the audio bridge\n";
@@ -297,7 +297,7 @@ int main(int argc, char** argv) {
 #ifdef _WIN32
         std::cout << "Registered Windows Explorer double-click handlers for .dmg, .pkg, and .app (HKCU).\n";
 #else
-        std::cout << "Registered LSM as the handler of .dmg, .pkg and .app files (XDG MIME, this user).\n";
+        std::cout << "Registered LSM as the handler of .dmg and .pkg files (XDG MIME, this user).\n";
 #endif
         return 0;
     }

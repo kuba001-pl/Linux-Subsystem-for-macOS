@@ -290,6 +290,8 @@ void activate(GtkApplication* app, gpointer user_data) {
     if (wsm::get_env("LSM_DEVTOOLS").empty())
         g_signal_connect(g_view, "context-menu", G_CALLBACK(+[](WebKitWebView*, WebKitContextMenu*, GdkEvent*, WebKitHitTestResult*, gpointer) -> gboolean { return TRUE; }), nullptr);
     g_signal_connect(g_view, "decide-policy", G_CALLBACK(on_decide_policy), nullptr);
+    // A password result can arrive after the window closed: it then finds no page to tell.
+    g_signal_connect(g_view, "destroy", G_CALLBACK(+[](GtkWidget*, gpointer) { g_view = nullptr; }), nullptr);
     g_signal_connect(g_view, "drag-data-received", G_CALLBACK(on_drag_data_received), nullptr);
 
     gtk_container_add(GTK_CONTAINER(window), GTK_WIDGET(g_view));

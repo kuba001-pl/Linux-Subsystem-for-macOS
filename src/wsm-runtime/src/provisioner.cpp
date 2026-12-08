@@ -1140,9 +1140,16 @@ bool Provisioner::make_payload(std::string& dir, std::string& err) {
     ::chmod(dir.c_str(), 0700);   // holds the password in clear text until setup removes it
 #endif
     std::ofstream(dir + wsm::host_path("\\authorized_keys"), std::ios::binary) << read_all(key + ".pub");
+#ifdef _WIN32
     std::ofstream(dir + wsm::host_path("\\password"), std::ios::binary) << pw;
     std::string kc = kcpassword(pw);
     std::ofstream(dir + wsm::host_path("\\kcpassword"), std::ios::binary).write(kc.data(), static_cast<std::streamsize>(kc.size()));
+#else
+    // The password in clear text (and its keychain form): 0600, as the saved copy.
+    if (!write_private_file(dir + "/password", pw) || !write_private_file(dir + "/kcpassword", kcpassword(pw))) {
+        err = "LSM couldn't prepare macOS's setup files. Check that the LSM folder is writable."; return false;
+    }
+#endif
     fs::copy_file(root_ + wsm::host_path("\\src\\wsm-guest\\provision\\wsm-offline-setup.sh"), dir + wsm::host_path("\\wsm-offline-setup.sh"),
                   fs::copy_options::overwrite_existing, ec);
 #ifdef _WIN32

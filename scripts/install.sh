@@ -58,6 +58,7 @@ run() {
 [[ "$(uname -s)" == Linux ]] || die "this installer is for Linux; on Windows use WSM's installer"
 [[ "$(uname -m)" == x86_64 ]] || die "LSM runs x86-64 macOS and needs an x86-64 PC (this is $(uname -m))"
 case "$PREFIX" in /*) ;; *) die "--prefix must be an absolute path" ;; esac
+case "$PREFIX" in *[[:cntrl:]]*) die "--prefix can't contain control characters" ;; esac
 case "$PREFIX" in *[\"\`\$\\%]*) die "--prefix can't contain \", \`, \$, \\ or % (the app-menu entry couldn't name it)" ;; esac
 case "$ROOT" in /*) ;; *) die "--root must be an absolute path" ;; esac
 

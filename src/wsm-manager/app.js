@@ -561,7 +561,7 @@ async function refreshUpdate() {
   b.disabled = !!(u.checking || u.installing);
   if (u.installing) { note.textContent = `Installing ${HOST.brand} ${u.latest}… ${HOST.brand} closes and opens again.`; b.textContent = "Updating"; }
   else if (u.checking) { note.textContent = "Checking for updates…"; b.textContent = "Checking"; }
-  else if (u.available) { note.textContent = `${HOST.brand} ${u.latest} is available.` + (u.winget ? " It installs through winget." : ""); b.textContent = `Update to ${u.latest}`; }
+  else if (u.available) { note.textContent = `${HOST.brand} ${u.latest} is available.` + (u.winget ? " It installs through winget." : ""); b.textContent = ON_LINUX ? "Get update" : `Update to ${u.latest}`; }
   else if (u.error) { note.textContent = u.error; b.textContent = "Check now"; }
   else if (u.checked_at) { note.textContent = `Up to date. Last checked ${new Date(u.checked_at * 1000).toLocaleString()}.`; b.textContent = "Check now"; }
   else { note.textContent = "Checks for updates once a day."; b.textContent = "Check now"; }
@@ -569,7 +569,11 @@ async function refreshUpdate() {
   if (u.checking && $("settings").classList.contains("open")) updatePoll = setTimeout(refreshUpdate, 1500);
 }
 $("update-action").onclick = async () => {
-  if (updateState?.available) {
+  if (updateState?.available && ON_LINUX) {
+    // Linux: the release page opens and the answer says how to install it (LSM installs nothing).
+    const r = await api("/api/update/install", { method: "POST" });
+    toast(r.error || "The release page is open in your browser.");
+  } else if (updateState?.available) {
     if (!confirm(`Install ${HOST.brand} ${updateState.latest} now? macOS shuts down and ${HOST.brand} closes during the update. Save your work in Mac apps first.`)) return;
     $("update-action").disabled = true;
     const r = await api("/api/update/install", { method: "POST" });
