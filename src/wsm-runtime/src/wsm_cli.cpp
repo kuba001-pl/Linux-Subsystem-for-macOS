@@ -8,15 +8,44 @@
 #include "wsm/shell_integration.hpp"
 #include "wsm/paths.hpp"
 
+#ifdef _WIN32
 #include <windows.h>
 #include <tlhelp32.h>
 #include <shlobj.h>
+#else
+#include <unistd.h>
+#include <cstdint>
+#include <cstdlib>
+#endif
 #include <filesystem>
 #include <fstream>
 #include <iostream>
 #include <string>
 #include <vector>
 
+#ifndef _WIN32
+static void print_usage() {
+    std::cout << "LSM — Linux Subsystem for macOS (CLI v0.1.0)\n"
+              << "Usage:\n"
+              << "  lsm doctor              Probe KVM, Vulkan/GPU, storage, and host readiness\n"
+              << "  lsm vm-cmd              Print the configured QEMU KVM command\n"
+              << "  lsm inspect <path>      Inspect a macOS .app bundle or Mach-O binary\n"
+              << "  lsm apps                List registered macOS applications\n"
+              << "  lsm import <path>       Import a macOS .app/.dmg/.pkg and add it to the applications menu\n"
+              << "  lsm open <path>         Handle a .dmg/.pkg/.app opened from the file manager\n"
+              << "  lsm launch <bundle_id>  Auto-start the LSM runtime and launch a registered macOS app\n"
+              << "  lsm register-shell      Register LSM as the handler of .dmg, .pkg and .app files\n"
+              << "  lsm bench               Measure the compositor's full-frame & dirty-rect latency\n"
+              << "  lsm compositor-verify   Verify the rootless compositor shows a window\n"
+              << "  lsm audio-verify        Verify the audio bridge\n";
+}
+
+// Commands that drive Windows itself (its windows, its screen) have no Linux counterpart.
+static int windows_only(const std::string& cmd) {
+    std::cerr << "lsm " << cmd << " is not available on Linux.\n";
+    return 2;
+}
+#else
 static void print_usage() {
     std::cout << "WSM — Windows Subsystem for macOS (CLI v0.1.0)\n"
               << "Usage:\n"
@@ -32,6 +61,7 @@ static void print_usage() {
               << "  wsm compositor-verify   Verify hardware DirectComposition rootless surface\n"
               << "  wsm audio-verify        Verify WASAPI low-latency audio endpoint\n";
 }
+#endif
 
 int main(int argc, char** argv) {
     if (argc < 2) {
@@ -41,11 +71,14 @@ int main(int argc, char** argv) {
 
     std::string cmd = argv[1];
 
+#ifndef _WIN32
+    if (cmd == "snap-manager" || cmd == "hide-runtime-windows") return windows_only(cmd);
+#else
     if (cmd == "snap-manager" && argc >= 3) {
         // Dev aid: captures the WSM Manager window (including WebView2 content) to a BMP.
         HWND h = FindWindowW(L"WsmNativeManagerWindow", nullptr);
         if (!h) { std::cerr << "WSM window not found\n"; return 1; }
-        ShowWindow(h, SW_RESTORE); SetForegroundWindow(h); Sleep(500);
+        ShowWindow(h, SW_RESTORE); SetForegroundWindow(h); wsm::sleep_ms(500);
         RECT r{}; GetWindowRect(h, &r);
         int w = r.right - r.left, hh = r.bottom - r.top;
         HDC screen = GetDC(nullptr), mem = CreateCompatibleDC(screen);
@@ -63,6 +96,7 @@ int main(int argc, char** argv) {
         std::cout << w << "x" << hh << "\n";
         return 0;
     }
+#endif
 
     if (cmd == "qmp" && argc >= 3) {
         // Dev aid: sends each argument as one raw QMP command on the runtime's socket.
@@ -73,7 +107,7 @@ int main(int argc, char** argv) {
             bool ok = qmp.execute(argv[i], resp, 5000);
             std::cout << resp << "\n";
             if (!ok) rc = 1;
-            Sleep(60);
+            wsm::sleep_ms(60);
         }
         return rc;
     }
@@ -94,9 +128,17 @@ int main(int argc, char** argv) {
             start = plus + 1;
         }
         qmp.execute("{\"execute\":\"system_reset\"}", resp);
+#ifdef _WIN32
         DWORD until = GetTickCount() + static_cast<DWORD>(atof(argv[3]) * 1000);
+#else
+        const uint64_t until = wsm::tick_ms() + static_cast<uint64_t>(atof(argv[3]) * 1000);
+#endif
         int sent = 0;
+#ifdef _WIN32
         while (GetTickCount() < until) {
+#else
+        while (wsm::tick_ms() < until) {
+#endif
             qmp.execute("{\"execute\":\"send-key\",\"arguments\":{\"keys\":[" + keys + "],\"hold-time\":250}}", resp, 1500);
             ++sent;
         }
@@ -116,6 +158,7 @@ int main(int argc, char** argv) {
             bool ok = wsm::runtime::create_app_start_menu_shortcut(a.name, a.id, ico, lnk);
             std::cout << (ok ? "linked  " : "FAILED  ") << a.name << "  " << lnk << "\n";
         }
+#ifdef _WIN32
         std::error_code ec;
         PWSTR p = nullptr;
         if (SUCCEEDED(SHGetKnownFolderPath(FOLDERID_Programs, 0, nullptr, &p))) {
@@ -123,9 +166,12 @@ int main(int argc, char** argv) {
             if (std::filesystem::is_empty(old, ec)) std::filesystem::remove(old, ec);
         }
         CoTaskMemFree(p);
+#endif
+        // (Linux never had the old "WSM Apps" Start menu folder: nothing to tidy up.)
         return 0;
     }
 
+#ifdef _WIN32
     if (cmd == "hide-runtime-windows") {
         // The macOS runtime must never be visible to the user: hide any window owned by QEMU.
         std::vector<DWORD> pids;
@@ -158,6 +204,7 @@ int main(int argc, char** argv) {
         std::cout << "Hidden " << ctx.n << " runtime window(s) across " << pids.size() << " runtime process(es).\n";
         return 0;
     }
+#endif
 
     if (cmd == "doctor") {
         auto report = wsm::core::probe_host_system(wsm::core::resolve_wsm_root() + "");
@@ -237,11 +284,21 @@ int main(int argc, char** argv) {
 
     if (cmd == "register-shell") {
         std::string err;
+#ifdef _WIN32
         if (!wsm::runtime::register_windows_shell_associations(wsm::core::resolve_wsm_root() + wsm::host_path("\\build\\native\\bin\\wsm.exe"), err)) {
+#else
+        // The same handler lsmd registers: lsmlaunch, installed next to lsm.
+        const auto launcher = std::filesystem::path(wsm::core::current_exe_path()).parent_path() / "lsmlaunch";
+        if (!wsm::runtime::register_windows_shell_associations(launcher.string(), err)) {
+#endif
             std::cerr << "Shell registration failed: " << err << "\n";
             return 1;
         }
+#ifdef _WIN32
         std::cout << "Registered Windows Explorer double-click handlers for .dmg, .pkg, and .app (HKCU).\n";
+#else
+        std::cout << "Registered LSM as the handler of .dmg, .pkg and .app files (XDG MIME, this user).\n";
+#endif
         return 0;
     }
 
@@ -261,7 +318,7 @@ int main(int argc, char** argv) {
         // Send Ctrl+C first to clear any partial bash line
         std::string resp;
         qmp.execute("{\"execute\":\"send-key\",\"arguments\":{\"keys\":[{\"type\":\"qcode\",\"data\":\"ctrl\"},{\"type\":\"qcode\",\"data\":\"c\"}],\"hold-time\":40}}", resp);
-        Sleep(200);
+        wsm::sleep_ms(200);
         qmp.type_ascii_text(std::string(argv[2]) + "\n");
         std::cout << "Cleared prompt and typed command into guest via AF_UNIX QMP.\n";
         return 0;
@@ -293,7 +350,11 @@ int main(int argc, char** argv) {
             std::cerr << "Compositor start failed: " << err << "\n";
             return 1;
         }
+#ifdef _WIN32
         std::cout << "Benchmarking DirectComposition on " << comp.gpu_adapter_name() << " (1920x1080, 120 frames)...\n";
+#else
+        std::cout << "Benchmarking the compositor (" << comp.gpu_adapter_name() << ", 1920x1080, 120 frames)...\n";
+#endif
         auto full = comp.benchmark_present(1920, 1080, 120, false);
         auto dirty = comp.benchmark_present(1920, 1080, 120, true);
         std::cout << "  Full-frame 1080p : avg=" << full.avg_us << " us, p50=" << full.p50_us
@@ -311,15 +372,23 @@ int main(int argc, char** argv) {
             std::cerr << "Compositor start failed: " << err << "\n";
             return 1;
         }
+#ifdef _WIN32
         std::cout << "DirectComposition initialized on GPU: " << comp.gpu_adapter_name() << "\n";
+#else
+        std::cout << "Compositor initialized: " << comp.gpu_adapter_name() << "\n";
+#endif
 
         wsm::proto::WindowDescriptor desc{};
         desc.window_id = 1001;
+#ifdef _WIN32
         desc.pid = GetCurrentProcessId();
+#else
+        desc.pid = static_cast<uint32_t>(getpid());
+#endif
         desc.bounds = {120, 120, 640, 360};
         desc.visible = 1;
         comp.create_or_update_window(desc, "WSM DirectComposition Hardware Surface Check");
-        Sleep(150);
+        wsm::sleep_ms(150);
 
         std::vector<uint8_t> pixels(640u * 360u * 4u, 0xFF);
         for (uint32_t y = 0; y < 360; ++y) {
@@ -335,9 +404,9 @@ int main(int argc, char** argv) {
         auto wins = comp.list_windows();
         std::cout << "Presented hardware frame: " << (presented ? "OK" : "FAIL")
                   << " | Active windows: " << wins.size() << "\n";
-        Sleep(250);
+        wsm::sleep_ms(250);
         comp.destroy_window(1001);
-        Sleep(100);
+        wsm::sleep_ms(100);
         comp.stop();
         return presented ? 0 : 1;
     }
@@ -345,10 +414,18 @@ int main(int argc, char** argv) {
     if (cmd == "audio-verify") {
         wsm::services::WasapiAudioBridge audio;
         if (!audio.initialize(48000, 2)) {
+#ifdef _WIN32
             std::cerr << "WASAPI initialization failed.\n";
+#else
+            std::cerr << "Audio bridge initialization failed.\n";
+#endif
             return 1;
         }
+#ifdef _WIN32
         std::cout << "WASAPI initialized on endpoint: " << audio.device_name() << "\n";
+#else
+        std::cout << "Audio bridge initialized on: " << audio.device_name() << "\n";
+#endif
         std::vector<float> silence(480 * 2, 0.0f);
         bool ok = audio.write_float_pcm(silence.data(), 480);
         std::cout << "PCM buffer submission: " << (ok ? "OK" : "FAIL") << "\n";

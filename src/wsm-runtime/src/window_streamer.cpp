@@ -12,11 +12,25 @@
 #include "wsm/ssh_port.hpp"
 #include "wsm/host_probe.hpp"
 
+#ifdef _WIN32
 #include <winsock2.h>
 #include <ws2tcpip.h>
 #include <windows.h>
 #include <tlhelp32.h>
 #include <shlobj.h>
+#else
+#include "wsm/host_codes.hpp"
+#include "wsm/paths.hpp"
+#include "wsm/posix_process.hpp"
+#include "wsm/socket_compat.hpp"
+
+#include <cerrno>
+#include <csignal>
+#include <cwctype>
+#include <fcntl.h>
+#include <sys/file.h>
+#include <sys/time.h>
+#endif
 
 #include <chrono>
 #include <cmath>
@@ -196,6 +210,7 @@ std::string quote_arg(const std::string& s) {
     return o + "\"";
 }
 
+#ifdef _WIN32
 struct Proc {
     HANDLE process = nullptr;
     HANDLE in_w = nullptr;   // our end of child's stdin
@@ -237,7 +252,36 @@ void close_proc(Proc& p) {
     if (p.process) CloseHandle(p.process);
     p = {};
 }
+#else
+// The desktop geometry the shared code reads (Windows' RECT and POINT), filled from the compositor.
+struct RECT { long left = 0, top = 0, right = 0, bottom = 0; };
+struct POINT { long x = 0, y = 0; };
 
+struct Proc {
+    wsm::core::ChildProcess child;   // stdin and stdout (with stderr) are pipes, as on Windows
+};
+
+// The command line Windows hands CreateProcess, split as CommandLineToArgvW does: ssh runs
+// directly, never through a shell.
+bool spawn(const std::string& cmdline, Proc& p) {
+    wsm::core::SpawnOptions o;
+    o.capture_output = true;
+    o.merge_stderr = true;
+    o.stdin_pipe = true;
+    return p.child.spawn(wsm::core::split_command_line(cmdline), o);
+}
+
+// Callers end the process first; this reaps it (no zombie) and closes the pipes.
+void close_proc(Proc& p) {
+    p.child.kill(SIGKILL);
+    p.child.wait(5000);
+    p = {};
+}
+#endif
+
+#ifndef _WIN32
+[[maybe_unused]] uint64_t fnv1a(const uint8_t* d, size_t n, uint64_t h);   // no caller left (Windows' either)
+#endif
 uint64_t fnv1a(const uint8_t* d, size_t n, uint64_t h = 1469598103934665603ull) {
     // Sampled hash: every 7th byte is enough to notice a changed frame and keeps it cheap.
     for (size_t i = 0; i < n; i += 7) { h ^= d[i]; h *= 1099511628211ull; }
@@ -250,18 +294,34 @@ WindowStreamer::WindowStreamer(compositor::RootlessCompositor& compositor, std::
     : compositor_(compositor), root_(std::move(wsm_root)) {
     // The per-frame screendump goes to %TEMP% (normally the system SSD), never to the drive
     // holding the runtime, so frame captures don't compete with macOS's own disk reads.
+#ifdef _WIN32
     char tmp[MAX_PATH] = {};
     DWORD n = GetTempPathA(MAX_PATH, tmp);
     ppm_path_ = (n > 0 && n < MAX_PATH ? std::string(tmp) : root_ + wsm::host_path("\\cache\\tmp\\")) + "wsm_stream_frame.ppm";
+#else
+    // Linux: $XDG_RUNTIME_DIR, in memory and this user's alone (QEMU writes the file: in a
+    // shared /tmp another user could plant a link at that name).
+    const std::string run = wsm::get_env("XDG_RUNTIME_DIR");
+    std::error_code ec;
+    ppm_path_ = (!run.empty() && std::filesystem::is_directory(run, ec) ? run + "/" : root_ + wsm::host_path("\\cache\\tmp\\")) + "wsm_stream_frame.ppm";
+#endif
 }
 
 WindowStreamer::~WindowStreamer() { stop(); }
 
+#ifdef _WIN32
 std::string WindowStreamer::ssh_base() const {
     return ssh_tool_command("ssh") + " -i " + quote_arg(ssh_private_key_path(root_)) +
            " -p " + std::to_string(runtime_ssh_port(root_)) + " -o IdentitiesOnly=yes -o BatchMode=yes -o StrictHostKeyChecking=no -o UserKnownHostsFile=NUL -o LogLevel=ERROR"
            " -o ConnectTimeout=10 -o ServerAliveInterval=10 -o ServerAliveCountMax=3 wsm@127.0.0.1 ";
 }
+#else
+std::string WindowStreamer::ssh_base() const {
+    return ssh_tool_command("ssh") + " -i " + quote_arg(ssh_private_key_path(root_)) +
+           " -p " + std::to_string(runtime_ssh_port(root_)) + " -o IdentitiesOnly=yes -o BatchMode=yes -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -o LogLevel=ERROR"
+           " -o ConnectTimeout=10 -o ServerAliveInterval=10 -o ServerAliveCountMax=3 wsm@127.0.0.1 ";
+}
+#endif
 
 int WindowStreamer::guest_exec(const std::string& command, std::string* out, uint32_t timeout_ms,
                                const std::function<void(const std::string&)>& on_line) const {
@@ -280,6 +340,7 @@ int WindowStreamer::guest_exec(const std::string& command, std::string* out, uin
             fed = pos + 1;
         }
     };
+#ifdef _WIN32
     CloseHandle(p.in_w); p.in_w = nullptr;
     std::string buf;
     char tmp[4096];
@@ -304,11 +365,33 @@ int WindowStreamer::guest_exec(const std::string& command, std::string* out, uin
     DWORD code = 255;
     GetExitCodeProcess(p.process, &code);
     close_proc(p);
+#else
+    p.child.close_stdin();
+    std::string buf;
+    int64_t deadline = now_ms() + timeout_ms;
+    int code = 255;
+    for (;;) {
+        const long n = p.child.read(buf, 30);
+        if (n > 0) { feed(buf); continue; }
+        // Output closed (its exit follows), or quiet and exited (a child of ssh may hold the pipe).
+        if (n < 0 ? p.child.wait(static_cast<int>(std::max<int64_t>(0, deadline - now_ms()))) : !p.child.running()) {
+            while (p.child.read(buf, 0) > 0) {}
+            buf += "\n";
+            feed(buf);
+            buf.pop_back();
+            code = p.child.exit_code();
+            break;
+        }
+        if (now_ms() > deadline) break;   // ended by close_proc; 255 as on Windows
+    }
+    close_proc(p);
+#endif
     if (out) *out = buf;
     return static_cast<int>(code);
 }
 
 int WindowStreamer::scp(const std::string& from, const std::string& to, uint32_t timeout_ms) const {
+#ifdef _WIN32
     std::string cmd = ssh_tool_command("scp") + " -q -i " +
                       quote_arg(ssh_private_key_path(root_)) +
                       " -P " + std::to_string(runtime_ssh_port(root_)) + " -o IdentitiesOnly=yes -o BatchMode=yes -o StrictHostKeyChecking=no -o UserKnownHostsFile=NUL"
@@ -327,6 +410,14 @@ int WindowStreamer::scp(const std::string& from, const std::string& to, uint32_t
     GetExitCodeProcess(p.process, &code);
     close_proc(p);
     return static_cast<int>(code);
+#else
+    // Argument by argument (a local path may hold any character); its output is not needed.
+    const std::vector<std::string> args = {
+        find_ssh_tool("scp").string(), "-q", "-i", ssh_private_key_path(root_), "-P", std::to_string(runtime_ssh_port(root_)),
+        "-o", "IdentitiesOnly=yes", "-o", "BatchMode=yes", "-o", "StrictHostKeyChecking=no", "-o", "UserKnownHostsFile=/dev/null",
+        "-o", "LogLevel=ERROR", "-o", "ConnectTimeout=10", from, to};
+    return wsm::core::run_process(args, nullptr, static_cast<int>(timeout_ms));   // -1: did not start, or timed out
+#endif
 }
 
 bool WindowStreamer::copy_to_guest(const std::string& local, const std::string& remote_rel) const {
@@ -339,7 +430,11 @@ bool WindowStreamer::copy_from_guest(const std::string& remote, const std::strin
 
 void WindowStreamer::kick() {
     kick_watch_.store(true);
+#ifdef _WIN32
     if (watch_proc_) TerminateProcess(static_cast<HANDLE>(watch_proc_), 0);
+#else
+    if (const int pid = watch_pid_.load(); pid > 0) ::kill(pid, SIGKILL);
+#endif
 }
 
 // One SSH session kept open with a shell on the other end: commands run in milliseconds
@@ -348,6 +443,7 @@ int WindowStreamer::quick(const std::string& command, std::string* out, uint32_t
     if (counts_as_activity) last_activity_ms_.store(now_ms());
     std::lock_guard<std::mutex> lk(sh_mu_);
     for (int attempt = 0; attempt < 2; ++attempt) {
+#ifdef _WIN32
         if (!sh_proc_ || WaitForSingleObject(static_cast<HANDLE>(sh_proc_), 0) == WAIT_OBJECT_0) {
             if (sh_proc_) { CloseHandle(static_cast<HANDLE>(sh_in_)); CloseHandle(static_cast<HANDLE>(sh_out_)); CloseHandle(static_cast<HANDLE>(sh_proc_)); }
             sh_proc_ = sh_in_ = sh_out_ = nullptr;
@@ -355,7 +451,19 @@ int WindowStreamer::quick(const std::string& command, std::string* out, uint32_t
             if (!spawn(ssh_base() + quote_arg("exec /bin/zsh -s"), p)) return -1;
             sh_proc_ = p.process; sh_in_ = p.in_w; sh_out_ = p.out_r;
         }
+#else
+        if (!sh_.running()) {   // never started, or it ended (and is reaped now)
+            sh_pid_.store(-1);
+            Proc p;
+            if (!spawn(ssh_base() + quote_arg("exec /bin/zsh -s"), p)) return -1;
+            sh_ = std::move(p.child);
+            sh_pid_.store(sh_.pid());
+        }
+        // Ends the shell for good (the next attempt or call starts a new one).
+        auto end_shell = [this] { sh_pid_.store(-1); sh_.kill(SIGKILL); sh_.wait(5000); };
+#endif
         std::string line = command + " 2>&1; echo \"__WSM_RC__ $?\"\n";
+#ifdef _WIN32
         DWORD wr = 0;
         if (!WriteFile(static_cast<HANDLE>(sh_in_), line.data(), static_cast<DWORD>(line.size()), &wr, nullptr)) {
             TerminateProcess(static_cast<HANDLE>(sh_proc_), 0);
@@ -363,6 +471,10 @@ int WindowStreamer::quick(const std::string& command, std::string* out, uint32_t
         }
         std::string buf;
         char tmp[4096]; DWORD n = 0, avail = 0;
+#else
+        if (!sh_.write(line)) { end_shell(); continue; }
+        std::string buf;
+#endif
         int64_t deadline = now_ms() + timeout_ms;
         for (;;) {
             size_t m = buf.find("__WSM_RC__ ");
@@ -372,6 +484,7 @@ int WindowStreamer::quick(const std::string& command, std::string* out, uint32_t
                 if (counts_as_activity) last_activity_ms_.store(now_ms());
                 return rc;
             }
+#ifdef _WIN32
             if (PeekNamedPipe(static_cast<HANDLE>(sh_out_), nullptr, 0, nullptr, &avail, nullptr) && avail > 0) {
                 if (ReadFile(static_cast<HANDLE>(sh_out_), tmp, sizeof(tmp), &n, nullptr) && n > 0) buf.append(tmp, n);
                 continue;
@@ -381,6 +494,12 @@ int WindowStreamer::quick(const std::string& command, std::string* out, uint32_t
                 TerminateProcess(static_cast<HANDLE>(sh_proc_), 0);
                 return -1;
             }
+#else
+            const long n = sh_.read(buf, 5);
+            if (n > 0) continue;
+            if (n < 0 || !sh_.running()) { end_shell(); break; }   // shell died
+            if (now_ms() > deadline) { end_shell(); return -1; }   // stuck: start over
+#endif
         }
     }
     return -1;
@@ -451,6 +570,7 @@ void WindowStreamer::set_share(const std::string& url, bool on) {
 }
 
 namespace {
+#ifdef _WIN32
 std::string utf8_of(const std::wstring& w) {
     if (w.empty()) return {};
     int n = WideCharToMultiByte(CP_UTF8, 0, w.data(), static_cast<int>(w.size()), nullptr, 0, nullptr, nullptr);
@@ -470,6 +590,56 @@ std::string guest_path_of_windows(const std::wstring& path) {
     while (!rest.empty() && rest.back() == L'/') rest.pop_back();
     return "$HOME/Windows/" + std::string(1, static_cast<char>(drive)) + (rest.empty() ? "" : "/" + utf8_of(rest));
 }
+#else
+// wchar_t is UTF-32 on Linux (the compositor's paths). Anything that is no Unicode scalar value
+// (a lone surrogate, past U+10FFFF) becomes U+FFFD.
+std::string utf8_of(const std::wstring& w) {
+    std::string s;
+    s.reserve(w.size());
+    for (wchar_t wc : w) {
+        uint32_t c = static_cast<uint32_t>(wc);
+        if (c > 0x10FFFF || (c >= 0xD800 && c <= 0xDFFF)) c = 0xFFFD;
+        if (c < 0x80) {
+            s += static_cast<char>(c);
+        } else if (c < 0x800) {
+            s += static_cast<char>(0xC0 | (c >> 6));
+            s += static_cast<char>(0x80 | (c & 0x3F));
+        } else if (c < 0x10000) {
+            s += static_cast<char>(0xE0 | (c >> 12));
+            s += static_cast<char>(0x80 | ((c >> 6) & 0x3F));
+            s += static_cast<char>(0x80 | (c & 0x3F));
+        } else {
+            s += static_cast<char>(0xF0 | (c >> 18));
+            s += static_cast<char>(0x80 | ((c >> 12) & 0x3F));
+            s += static_cast<char>(0x80 | ((c >> 6) & 0x3F));
+            s += static_cast<char>(0x80 | (c & 0x3F));
+        }
+    }
+    return s;
+}
+
+// The folder WebDavServer shares on Linux by default, under its name there: the home folder
+// as "Home". /home/u/Documents/a.txt -> $HOME/Linux/Home/Documents/a.txt; empty outside it.
+std::string guest_path_of_host(const std::string& path) {
+    namespace fs = std::filesystem;
+    const std::string home = wsm::get_env("HOME");
+    if (home.empty() || path.empty() || path[0] != '/') return {};
+    const fs::path rel = fs::path(path).lexically_normal().lexically_relative(fs::path(home).lexically_normal());
+    if (rel.empty() || *rel.begin() == "..") return {};
+    std::string r = rel.generic_string();
+    while (!r.empty() && r.back() == '/') r.pop_back();
+    return "$HOME/Linux/Home" + (r.empty() || r == "." ? std::string() : "/" + r);
+}
+
+std::string guest_path_of_windows(const std::wstring& path) { return guest_path_of_host(utf8_of(path)); }
+#endif
+
+// The host's files in macOS: ~/<kShare> (the WebDAV share) and "<kShare> Desktop" ... links.
+#ifdef _WIN32
+const std::string kShare = "Windows";
+#else
+const std::string kShare = "Linux";
+#endif
 
 // A double-quoted zsh word that keeps $HOME live and everything else literal.
 std::string dq_home(const std::string& p) {
@@ -483,6 +653,7 @@ std::string dq_home(const std::string& p) {
     return o + "\"";
 }
 
+#ifdef _WIN32
 std::string known_folder_guest(REFKNOWNFOLDERID id) {
     PWSTR p = nullptr;
     std::string out;
@@ -490,11 +661,37 @@ std::string known_folder_guest(REFKNOWNFOLDERID id) {
     CoTaskMemFree(p);
     return out;
 }
+#else
+// Linux: the XDG user folders (~/.config/user-dirs.dirs, as xdg-user-dir reads them), under
+// the Windows names the shared code asks for. A folder set to $HOME itself means "none".
+struct KnownFolder { const char* key; const char* fallback; };
+constexpr KnownFolder FOLDERID_Desktop{"XDG_DESKTOP_DIR", "Desktop"};
+constexpr KnownFolder FOLDERID_Documents{"XDG_DOCUMENTS_DIR", "Documents"};
+constexpr KnownFolder FOLDERID_Downloads{"XDG_DOWNLOAD_DIR", "Downloads"};
+
+std::string known_folder_guest(const KnownFolder& id) {
+    const std::string home = wsm::get_env("HOME");
+    if (home.empty()) return {};
+    std::string dir = home + "/" + id.fallback;
+    std::ifstream in(wsm::core::xdg_config_home() / "user-dirs.dirs");
+    for (std::string l; std::getline(in, l);) {
+        // XDG_DESKTOP_DIR="$HOME/Desktop" (or an absolute path)
+        if (l.rfind(std::string(id.key) + "=\"", 0) != 0 || l.size() < std::strlen(id.key) + 3 || l.back() != '"') continue;
+        std::string v = l.substr(std::strlen(id.key) + 2, l.size() - std::strlen(id.key) - 3);
+        if (v.rfind("$HOME", 0) == 0) v = home + v.substr(5);
+        if (!v.empty() && v[0] == '/') dir = v;
+    }
+    std::error_code ec;
+    if (!std::filesystem::is_directory(dir, ec)) return {};
+    const std::string guest = guest_path_of_host(dir);
+    return guest == "$HOME/Linux/Home" ? std::string() : guest;
+}
+#endif
 } // namespace
 
 void WindowStreamer::reveal_windows_drives() {
     mount_share();
-    quick("mkdir -p ~/Windows; open ~/Windows", nullptr, 15000);
+    quick("mkdir -p ~/" + kShare + "; open ~/" + kShare, nullptr, 15000);
 }
 
 void WindowStreamer::open_dropped_files(uint64_t host_window_id, const std::vector<std::wstring>& paths) {
@@ -546,28 +743,28 @@ void WindowStreamer::mount_share() {
     // macOS's own WebDAV client; -S: never show a dialog. Read-write because the server speaks
     // WebDAV class 2 (locks).
     if (on) {
-        quick("mkdir -p ~/Windows; mount | grep -q \" on $HOME/Windows \" || /sbin/mount_webdav -S -v Windows '" + url +
-              "' ~/Windows", nullptr, 30000);
+        quick("mkdir -p ~/" + kShare + "; mount | grep -q \" on $HOME/" + kShare + " \" || /sbin/mount_webdav -S -v " +
+              kShare + " '" + url + "' ~/" + kShare, nullptr, 30000);
         // Your Windows Desktop, Documents and Downloads next to the Mac ones: links in the home
         // folder and in Finder's sidebar, and Save dialogs start in Windows Documents once, so
         // a document saved from a Mac app is simply in Documents on Windows.
         const std::string desk = known_folder_guest(FOLDERID_Desktop);
         const std::string docs = known_folder_guest(FOLDERID_Documents);
         const std::string down = known_folder_guest(FOLDERID_Downloads);
-        std::string cmd = "mount | grep -q \" on $HOME/Windows \" || exit 0; ";
-        const std::pair<const char*, std::string> links[] = {{"Windows Desktop", desk}, {"Windows Documents", docs}, {"Windows Downloads", down}};
+        std::string cmd = "mount | grep -q \" on $HOME/" + kShare + " \" || exit 0; ";
+        const std::pair<std::string, std::string> links[] = {{kShare + " Desktop", desk}, {kShare + " Documents", docs}, {kShare + " Downloads", down}};
         for (const auto& [name, target] : links) {
             if (target.empty()) continue;
             cmd += "[ -d " + dq_home(target) + " ] && ln -sfn " + dq_home(target) + " \"$HOME/" + name + "\"; ";
         }
         cmd += "if [ ! -e ~/Library/Caches/WSM/.finder-sidebar ]; then "
-               "for f in \"$HOME/Windows\" \"$HOME/Windows Desktop\" \"$HOME/Windows Documents\" \"$HOME/Windows Downloads\"; do "
+               "for f in \"$HOME/" + kShare + "\" \"$HOME/" + kShare + " Desktop\" \"$HOME/" + kShare + " Documents\" \"$HOME/" + kShare + " Downloads\"; do "
                "[ -e \"$f\" ] && /usr/bin/sfltool add-item com.apple.LSSharedFileList.FavoriteItems \"file://$f/\" >/dev/null 2>&1; done; "
-               "[ -d \"$HOME/Windows Documents\" ] && defaults write -g NSNavLastRootDirectory -string \"$HOME/Windows Documents\"; "
+               "[ -d \"$HOME/" + kShare + " Documents\" ] && defaults write -g NSNavLastRootDirectory -string \"$HOME/" + kShare + " Documents\"; "
                "mkdir -p ~/Library/Caches/WSM && touch ~/Library/Caches/WSM/.finder-sidebar; fi; true";
         quick(cmd, nullptr, 30000);
     } else
-        quick("mount | grep -q \" on $HOME/Windows \" && umount ~/Windows; true", nullptr, 30000);
+        quick("mount | grep -q \" on $HOME/" + kShare + " \" && umount ~/" + kShare + "; true", nullptr, 30000);
 }
 
 // Icons for the "System Apps" folder (Finder, Calculator, ...), rendered inside macOS once and
@@ -587,6 +784,7 @@ void WindowStreamer::fetch_system_icons() {
     fs::create_directories(dir, ec);
     const std::string tar = dir + wsm::host_path("\\system-icons.tar");
     if (!copy_from_guest("Library/Caches/WSM/system-icons.tar", tar)) return;
+#ifdef _WIN32
     std::wstring cmd = L"C:\\Windows\\System32\\tar.exe -xf \"" + fs::path(tar).wstring() + L"\" -C \"" + fs::path(dir).wstring() + L"\"";
     STARTUPINFOW si{}; si.cb = sizeof(si);
     PROCESS_INFORMATION pi{};
@@ -594,6 +792,9 @@ void WindowStreamer::fetch_system_icons() {
         WaitForSingleObject(pi.hProcess, 60000);
         CloseHandle(pi.hThread); CloseHandle(pi.hProcess);
     }
+#else
+    wsm::core::run_process({"tar", "-xf", tar, "-C", dir}, nullptr, 60000);
+#endif
     fs::remove(tar, ec);
     // A few bundles have no identifier; a slow first run that stopped early is retried next start.
     if (total > 0 && done + 3 >= total) std::ofstream(dir + wsm::host_path("\\complete")) << done << "\n";
@@ -621,7 +822,7 @@ void WindowStreamer::tune_simulators() {
     std::thread([this] {
         if (!copy_to_guest(root_ + wsm::host_path("\\src\\wsm-guest\\agent\\wsm-sim-tune.sh"), "Library/Caches/WSM/wsm-sim-tune.sh")) return;
         for (int round = 0; round < 30; ++round) {
-            for (int i = 0; i < (round ? 30 : 5) && running_.load(); ++i) Sleep(1000);
+            for (int i = 0; i < (round ? 30 : 5) && running_.load(); ++i) wsm::sleep_ms(1000);
             if (!running_.load()) return;
             std::string out;
             guest_exec("zsh ~/Library/Caches/WSM/wsm-sim-tune.sh", &out, 120000);
@@ -648,7 +849,7 @@ void WindowStreamer::prewarm_apps() {
     std::string list;
     for (auto& id : ids) list += " " + id;
     std::thread([this, list] {
-        for (int i = 0; i < 15 && running_.load(); ++i) Sleep(1000);
+        for (int i = 0; i < 15 && running_.load(); ++i) wsm::sleep_ms(1000);
         if (!running_.load() || !watching_.load()) return;
         quick("( ( for id in" + list + "; do "
               "p=$(osascript -l JavaScript -e \"ObjC.import('AppKit'); $.NSWorkspace.sharedWorkspace.URLForApplicationWithBundleIdentifier('$id').path.js\" 2>/dev/null); "
@@ -671,10 +872,19 @@ void WindowStreamer::start() {
 
 void WindowStreamer::stop() {
     if (!running_.exchange(false)) return;
+#ifdef _WIN32
     if (watch_proc_) TerminateProcess(static_cast<HANDLE>(watch_proc_), 0);
     in_cv_.notify_all();
     if (vnc_sock_ != static_cast<uintptr_t>(INVALID_SOCKET)) closesocket(static_cast<SOCKET>(vnc_sock_));
     if (sh_proc_) TerminateProcess(static_cast<HANDLE>(sh_proc_), 0);
+#else
+    if (const int pid = watch_pid_.load(); pid > 0) ::kill(pid, SIGKILL);
+    in_cv_.notify_all();
+    // Closing a socket doesn't wake a recv() blocked on it on Linux; shutting it down does.
+    // vnc_loop closes it.
+    if (vnc_sock_ != static_cast<uintptr_t>(INVALID_SOCKET)) shutdown(static_cast<SOCKET>(vnc_sock_), SHUT_RDWR);
+    if (const int pid = sh_pid_.load(); pid > 0) ::kill(pid, SIGKILL);
+#endif
     if (vnc_thread_.joinable()) vnc_thread_.join();
     if (watch_thread_.joinable()) watch_thread_.join();
     if (capture_thread_.joinable()) capture_thread_.join();
@@ -683,6 +893,14 @@ void WindowStreamer::stop() {
     if (dump_thread_.joinable()) dump_thread_.join();
     if (input_thread_.joinable()) input_thread_.join();
     if (setup_thread_.joinable()) setup_thread_.join();
+#ifndef _WIN32
+    {
+        std::lock_guard<std::mutex> lk(sh_mu_);   // reap the persistent shell
+        sh_pid_.store(-1);
+        sh_.kill(SIGKILL);
+        sh_.wait(5000);
+    }
+#endif
 }
 
 std::string WindowStreamer::debug_json() const {
@@ -705,6 +923,7 @@ bool WindowStreamer::debug_dump_frame(uint32_t wid, const std::string& path) {
     auto it = frames_by_win_.find(wid);
     if (it == frames_by_win_.end() || it->second.px.empty()) return false;
     const Frame& f = it->second;
+#ifdef _WIN32
     BITMAPFILEHEADER bf{}; BITMAPINFOHEADER bi{};
     bi.biSize = sizeof(bi); bi.biWidth = f.w; bi.biHeight = -f.h; bi.biPlanes = 1; bi.biBitCount = 32;
     bf.bfType = 0x4D42; bf.bfOffBits = sizeof(bf) + sizeof(bi);
@@ -712,6 +931,22 @@ bool WindowStreamer::debug_dump_frame(uint32_t wid, const std::string& path) {
     std::ofstream o(path, std::ios::binary | std::ios::trunc);
     o.write(reinterpret_cast<const char*>(&bf), sizeof(bf));
     o.write(reinterpret_cast<const char*>(&bi), sizeof(bi));
+#else
+    // The same file: BITMAPFILEHEADER (14 bytes) and BITMAPINFOHEADER (40), little-endian,
+    // top-down 32-bit BGRA rows.
+    uint8_t hdr[54] = {};
+    auto put = [&](size_t at, uint32_t v, int n) { for (int i = 0; i < n; ++i) hdr[at + i] = static_cast<uint8_t>(v >> (8 * i)); };
+    put(0, 0x4D42, 2);
+    put(2, static_cast<uint32_t>(sizeof(hdr) + f.px.size()), 4);
+    put(10, sizeof(hdr), 4);
+    put(14, 40, 4);
+    put(18, static_cast<uint32_t>(f.w), 4);
+    put(22, static_cast<uint32_t>(-f.h), 4);
+    put(26, 1, 2);
+    put(28, 32, 2);
+    std::ofstream o(path, std::ios::binary | std::ios::trunc);
+    o.write(reinterpret_cast<const char*>(hdr), sizeof(hdr));
+#endif
     o.write(reinterpret_cast<const char*>(f.px.data()), static_cast<std::streamsize>(f.px.size()));
     return static_cast<bool>(o);
 }
@@ -730,12 +965,12 @@ void WindowStreamer::watch_loop() {
         std::error_code ec;
         if (std::filesystem::exists(root_ + wsm::host_path("\\runtime\\config\\setup-running"), ec) ||
             !std::filesystem::exists(root_ + wsm::host_path("\\runtime\\config\\runtime-ready.json"), ec)) {
-            Sleep(2000);
+            wsm::sleep_ms(2000);
             continue;
         }
         setup_detection_known_.store(false);
         std::string desktop;
-        if (guest_exec(desktop_probe_command(), &desktop, 15000) != 0) { Sleep(2000); continue; }
+        if (guest_exec(desktop_probe_command(), &desktop, 15000) != 0) { wsm::sleep_ms(2000); continue; }
         if (desktop.rfind("UAU ", 0) == 0) {
             std::istringstream probe(desktop.substr(4));
             uint32_t pid = 0; std::string elapsed;
@@ -745,7 +980,7 @@ void WindowStreamer::watch_loop() {
                     << "Recovering stalled runtime UserAccountUpdater pid " << pid << ", age " << elapsed << "\n";
                 guest_exec(recover_runtime_account_command(pid), nullptr, 15000);
             }
-            Sleep(2000); continue;
+            wsm::sleep_ms(2000); continue;
         }
         recovered_updater = 0;
         if (desktop.rfind("LOGIN ", 0) == 0) {
@@ -763,25 +998,34 @@ void WindowStreamer::watch_loop() {
                 std::ofstream(root_ + wsm::host_path("\\logs\\window-stream.log"), std::ios::app)
                     << "Runtime at the login window for " << age << " s: restarting it to log in automatically\n";
                 guest_exec("sync; sudo -n shutdown -r now", nullptr, 15000);
-                Sleep(20000);
+                wsm::sleep_ms(20000);
             }
-            Sleep(2000); continue;
+            wsm::sleep_ms(2000); continue;
         }
-        if (desktop != "READY\n" && desktop != "READY\r\n") { Sleep(2000); continue; }
+        if (desktop != "READY\n" && desktop != "READY\r\n") { wsm::sleep_ms(2000); continue; }
         Proc p;
         // SSH can answer during boot, before a GUI session exists. AppKit calls
         // can block indefinitely there; wait for this runtime user's console.
-        if (!spawn(ssh_base() + quote_arg("test \"$(stat -f %Su /dev/console)\" = wsm && exec osascript -l JavaScript -"), p)) { Sleep(2000); continue; }
+        if (!spawn(ssh_base() + quote_arg("test \"$(stat -f %Su /dev/console)\" = wsm && exec osascript -l JavaScript -"), p)) { wsm::sleep_ms(2000); continue; }
+#ifdef _WIN32
         watch_proc_ = p.process;
         DWORD wr = 0;
         WriteFile(p.in_w, kWindowScript, static_cast<DWORD>(std::strlen(kWindowScript)), &wr, nullptr);
         CloseHandle(p.in_w); p.in_w = nullptr;
+#else
+        watch_pid_.store(p.child.pid());
+        p.child.write(kWindowScript);
+        p.child.close_stdin();
+#endif
 
         std::string acc, last_list;
+#ifdef _WIN32
         char buf[8192];
         DWORD n = 0;
+#endif
         int64_t last_output = now_ms(); bool received_output = false;
         while (running_.load()) {
+#ifdef _WIN32
             DWORD available = 0;
             if (!PeekNamedPipe(p.out_r, nullptr, 0, nullptr, &available, nullptr)) break;
             if (!available) {
@@ -795,6 +1039,19 @@ void WindowStreamer::watch_loop() {
             if (!ReadFile(p.out_r, buf, std::min<DWORD>(sizeof(buf), available), &n, nullptr) || !n) break;
             last_output = now_ms();
             acc.append(buf, n);
+#else
+            const long got = p.child.read(acc, 10);   // appends what came
+            if (got < 0) break;                        // the session ended
+            if (!got) {
+                if (!p.child.running()) break;
+                if (window_watcher_timed_out(now_ms() - last_output, received_output)) {
+                    std::ofstream(root_ + wsm::host_path("\\logs\\window-stream.log"), std::ios::app) << "Window reporter stopped responding; reconnecting without restarting macOS\n";
+                    break;
+                }
+                continue;
+            }
+            last_output = now_ms();
+#endif
             size_t pos;
             while ((pos = acc.find('\n')) != std::string::npos) {
                 std::string line = acc.substr(0, pos);
@@ -814,7 +1071,7 @@ void WindowStreamer::watch_loop() {
                         std::thread([this] {
                             // The first SSH response can arrive before Setup Assistant closes.
                             // Avoid prewarming an app or cleaning up while its overlay is active.
-                            while (running_.load() && (!setup_detection_known_.load() || setup_active_.load())) Sleep(500);
+                            while (running_.load() && (!setup_detection_known_.load() || setup_active_.load())) wsm::sleep_ms(500);
                             if (!running_.load()) return;
                             // scp doesn't create folders, and cache cleanup inside macOS can remove it.
                             quick("mkdir -p ~/Library/Caches/WSM/icons ~/Library/Caches/WSM/inbox", nullptr, 15000);
@@ -826,14 +1083,14 @@ void WindowStreamer::watch_loop() {
                                 mount_share();
                                 // After the first app launch has had the disk to itself.
                                 std::thread([this] {
-                                    for (int i = 0; i < 60 && running_.load(); ++i) Sleep(1000);
+                                    for (int i = 0; i < 60 && running_.load(); ++i) wsm::sleep_ms(1000);
                                     if (running_.load() && watching_.load()) fetch_system_icons();
                                 }).detach();
                                 if (trc == 0) {
                                     // Defer 17 GB leftover cleanup so it never starves the user's
                                     // very first app launch right after setup completes.
                                     std::thread([this] {
-                                        for (int i = 0; i < 25 && running_.load(); ++i) Sleep(1000);
+                                        for (int i = 0; i < 25 && running_.load(); ++i) wsm::sleep_ms(1000);
                                         if (running_.load() && watching_.load()) post_setup_cleanup();
                                     }).detach();
                                 }
@@ -867,12 +1124,17 @@ void WindowStreamer::watch_loop() {
         setup_detection_known_.store(false);
         setup_active_.store(false);
         setup_needs_attention_.store(false);
+#ifdef _WIN32
         watch_proc_ = nullptr;
         TerminateProcess(p.process, 0);
         close_proc(p);
+#else
+        watch_pid_.store(-1);   // before it is reaped: kick() never signals a reused pid
+        close_proc(p);
+#endif
         // Runtime gone (paused/stopped/booting): drop its windows, retry shortly.
         apply_window_list(kDisconnected);  // disconnected: drop windows, quit nothing
-        for (int i = 0; i < 30 && running_.load() && !kick_watch_.exchange(false); ++i) Sleep(100);
+        for (int i = 0; i < 30 && running_.load() && !kick_watch_.exchange(false); ++i) wsm::sleep_ms(100);
     }
 }
 
@@ -885,7 +1147,7 @@ void WindowStreamer::setup_assistant_loop() {
     while (running_.load()) {
         if (!watching_ || !setup_active_) {
             previous = SetupAssistantStep::Unknown; matching_frames = 0; unknown_since = 0;
-            setup_needs_attention_.store(false); setup_unhandled_.store(false); Sleep(500); continue;
+            setup_needs_attention_.store(false); setup_unhandled_.store(false); wsm::sleep_ms(500); continue;
         }
         if (!unknown_since) unknown_since = now_ms();
         // The runtime finished setup, so this is MiniBuddy (after an update or new system
@@ -903,14 +1165,14 @@ void WindowStreamer::setup_assistant_loop() {
                   "[ -f /var/db/.AppleSetupDone ] && [ -n \"$P\" ] && kill -TERM $P; true", nullptr, 15000);
         }
         std::string error;
-        if (!q.capture_screendump_ppm(ppm, error)) { matching_frames = 0; Sleep(1000); continue; }
+        if (!q.capture_screendump_ppm(ppm, error)) { matching_frames = 0; wsm::sleep_ms(1000); continue; }
         std::ifstream f(ppm, std::ios::binary);
         std::string magic; int w = 0, h = 0, max = 0;
         f >> magic >> w >> h >> max; f.get();
-        if (magic != "P6" || w < 160 || h < 90 || w > 8192 || h > 8192 || max != 255) { matching_frames = 0; Sleep(1000); continue; }
+        if (magic != "P6" || w < 160 || h < 90 || w > 8192 || h > 8192 || max != 255) { matching_frames = 0; wsm::sleep_ms(1000); continue; }
         std::vector<uint8_t> pixels(static_cast<size_t>(w) * h * 3);
         f.read(reinterpret_cast<char*>(pixels.data()), static_cast<std::streamsize>(pixels.size()));
-        if (static_cast<size_t>(f.gcount()) != pixels.size()) { matching_frames = 0; Sleep(1000); continue; }
+        if (static_cast<size_t>(f.gcount()) != pixels.size()) { matching_frames = 0; wsm::sleep_ms(1000); continue; }
         const auto action = recognize_setup_assistant(pixels.data(), w, h);
         // The initial country screen is a detection marker, never an actionable button.
         // Apple Account is safe to handle: its template click is specifically "Other Sign-In
@@ -918,7 +1180,7 @@ void WindowStreamer::setup_assistant_loop() {
         // credential field or Continue button is ever guessed or submitted.
         if (!setup_action_clickable(action.step)) {
             previous = action.step; matching_frames = 0;
-            Sleep(1000); continue;
+            wsm::sleep_ms(1000); continue;
         }
         unknown_since = 0; setup_needs_attention_.store(false); setup_unhandled_.store(false);
         matching_frames = action.step == previous ? matching_frames + 1 : 1;
@@ -928,8 +1190,8 @@ void WindowStreamer::setup_assistant_loop() {
             // account-specific prompts, are left untouched; never guess at a blue button.
             q.send_mouse_click(action.x, action.y);
             previous = SetupAssistantStep::Unknown; matching_frames = 0;
-            Sleep(2500);
-        } else Sleep(1000);
+            wsm::sleep_ms(2500);
+        } else wsm::sleep_ms(1000);
     }
 }
 
@@ -948,6 +1210,7 @@ void WindowStreamer::post_setup_cleanup() {
     // download in progress (deleting it killed one), and nothing while a download holds the lock.
     uint64_t freed = 0;
     const std::string inst = root_ + wsm::host_path("\\runtime\\reims-ctl\\installers");
+#ifdef _WIN32
     {
         HANDLE lk = CreateFileA((inst + wsm::host_path("\\.lock")).c_str(), GENERIC_READ | GENERIC_WRITE, 0, nullptr, OPEN_EXISTING, 0, nullptr);
         if (lk == INVALID_HANDLE_VALUE && GetLastError() == ERROR_SHARING_VIOLATION) return;   // try again next start
@@ -960,6 +1223,23 @@ void WindowStreamer::post_setup_cleanup() {
         if (snap != INVALID_HANDLE_VALUE) CloseHandle(snap);
         if (downloading) return;                                   // try again next start
     }
+#else
+    {
+        // A download holds the .lock file exclusively (flock: Windows' share mode 0) and runs
+        // as reims-util.
+        const int lk = ::open((inst + "/.lock").c_str(), O_RDWR | O_CLOEXEC);
+        if (lk >= 0) {
+            const bool held = ::flock(lk, LOCK_EX | LOCK_NB) != 0 && errno == EWOULDBLOCK;
+            ::close(lk);
+            if (held) return;                                      // try again next start
+        }
+        for (auto& e : fs::directory_iterator("/proc", ec)) {
+            std::ifstream in(e.path() / "comm");
+            std::string comm;
+            if (std::getline(in, comm) && comm == "reims-util") return;   // try again next start
+        }
+    }
+#endif
     for (auto& e : fs::directory_iterator(inst, ec)) {
         auto ext = e.path().extension().string();
         for (auto& ch : ext) ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
@@ -1125,8 +1405,15 @@ void WindowStreamer::sync_host_window(GuestWin& g) {
         // First window of this app: place it where it is in the runtime, kept inside the
         // primary monitor's work area. Later windows of the app keep the same offset so menus
         // and sheets line up with their parent.
+#ifdef _WIN32
         RECT wa{};
         SystemParametersInfoW(SPI_GETWORKAREA, 0, &wa, 0);
+#else
+        // The compositor's (the GTK thread's) look at the desktop; none yet: the runtime's
+        // screen, so the window opens where it is in the runtime.
+        RECT wa{0, 0, std::lround(screen_w_ * compositor_.ui_scale()), std::lround(screen_h_ * compositor_.ui_scale())};
+        if (int l = 0, t = 0, r = 0, b = 0; compositor_.work_area(l, t, r, b)) wa = {l, t, r, b};
+#endif
         // Window geometry is in runtime points; the compositor multiplies it by its UI scale.
         const float k = compositor_.ui_scale();
         wa = {std::lround(wa.left / k), std::lround(wa.top / k), std::lround(wa.right / k), std::lround(wa.bottom / k)};
@@ -1150,10 +1437,15 @@ void WindowStreamer::sync_host_window(GuestWin& g) {
         uint64_t id = d.window_id;
         // The HWND is created asynchronously on the compositor thread.
         // Relaunching or pinning the taskbar button opens the app as its Start menu shortcut does.
+#ifdef _WIN32
         wchar_t exe[MAX_PATH]{};
         GetModuleFileNameW(nullptr, exe, MAX_PATH);
         const std::filesystem::path launcher_path = std::filesystem::path(exe).parent_path() / L"wsmlaunch.exe";
         const std::string launcher = utf8_of(launcher_path.wstring());
+#else
+        const std::filesystem::path launcher_path = std::filesystem::path(wsm::core::current_exe_path()).parent_path() / "lsmlaunch";
+        const std::string launcher = launcher_path.string();
+#endif
         std::string relaunch;
         std::error_code exists_ec;
         if (!bundle.empty() && bundle.find('"') == std::string::npos && std::filesystem::exists(launcher_path, exists_ec))
@@ -1161,7 +1453,7 @@ void WindowStreamer::sync_host_window(GuestWin& g) {
         std::thread([this, id, bundle, icon, relaunch, owner] {
             const bool have_icon = std::filesystem::exists(icon);
             for (int i = 0; i < 100; ++i) {   // up to 5 s: a busy compositor makes it late
-                Sleep(50);
+                wsm::sleep_ms(50);
                 if (compositor_.set_window_identity(id, bundle.empty() ? "" : "WSM.App." + bundle,
                                                     have_icon ? icon : "", have_icon ? relaunch : "",
                                                     owner.empty() ? bundle : owner)) break;
@@ -1223,7 +1515,12 @@ bool sock_read(SOCKET s, void* buf, size_t len) {
 bool sock_write(SOCKET s, const void* buf, size_t len) {
     auto* p = static_cast<const char*>(buf);
     while (len) {
+#ifdef _WIN32
         int n = send(s, p, static_cast<int>(len), 0);
+#else
+        // QEMU gone: an error, never SIGPIPE (which would end the whole process).
+        int n = static_cast<int>(send(s, p, len, MSG_NOSIGNAL));
+#endif
         if (n <= 0) return false;
         p += n; len -= static_cast<size_t>(n);
     }
@@ -1238,23 +1535,33 @@ uint32_t be32(const uint8_t* p) { return (uint32_t(p[0]) << 24) | (uint32_t(p[1]
 // which parts of the screen changed and sends only those, so a blinking caret costs a few
 // hundred bytes instead of a 6 MB screen capture. Pixels land straight in fb_ (BGRX).
 void WindowStreamer::vnc_loop() {
+#ifdef _WIN32
     WSADATA wsa{};
     WSAStartup(MAKEWORD(2, 2), &wsa);
+#endif
     while (running_.load()) {
-        if (!watching_.load()) { vnc_live_.store(false); Sleep(500); continue; }
+        if (!watching_.load()) { vnc_live_.store(false); wsm::sleep_ms(500); continue; }
         // The streamer also launches SSH children with handle inheritance enabled. Keep the
         // VNC connection private to wsmd so a child cannot retain it after this loop closes it.
+#ifdef _WIN32
         SOCKET s = WSASocketW(AF_INET, SOCK_STREAM, IPPROTO_TCP, nullptr, 0,
                               WSA_FLAG_OVERLAPPED | WSA_FLAG_NO_HANDLE_INHERIT);
+#else
+        SOCKET s = socket(AF_INET, SOCK_STREAM | SOCK_CLOEXEC, IPPROTO_TCP);
+#endif
         sockaddr_in a{}; a.sin_family = AF_INET; a.sin_port = htons(kVncPort);
         inet_pton(AF_INET, "127.0.0.1", &a.sin_addr);
         if (s == INVALID_SOCKET || connect(s, reinterpret_cast<sockaddr*>(&a), sizeof(a)) != 0) {
             if (s != INVALID_SOCKET) closesocket(s);
             vnc_live_.store(false);
-            for (int i = 0; i < 30 && running_.load(); ++i) Sleep(100);
+            for (int i = 0; i < 30 && running_.load(); ++i) wsm::sleep_ms(100);
             continue;
         }
+#ifdef _WIN32
         BOOL nd = TRUE;
+#else
+        int nd = 1;
+#endif
         setsockopt(s, IPPROTO_TCP, TCP_NODELAY, reinterpret_cast<const char*>(&nd), sizeof(nd));
         int rcv = 8 << 20;
         setsockopt(s, SOL_SOCKET, SO_RCVBUF, reinterpret_cast<const char*>(&rcv), sizeof(rcv));
@@ -1294,15 +1601,27 @@ void WindowStreamer::vnc_loop() {
         if (ok) vnc_live_.store(true);
 
         std::vector<uint8_t> row;
+#ifdef _WIN32
         DWORD rto = 3000;
+#else
+        timeval rto{3, 0};
+#endif
         setsockopt(s, SOL_SOCKET, SO_RCVTIMEO, reinterpret_cast<const char*>(&rto), sizeof(rto));
         while (ok && running_.load()) {
             uint8_t type = 0;
             if (!watching_.load()) break;
+#ifdef _WIN32
             if (!sock_read(s, &type, 1)) {
                 if (WSAGetLastError() == WSAETIMEDOUT && watching_.load()) continue;  // nothing changed
                 break;
             }
+#else
+            errno = 0;   // a closed connection (recv 0) leaves errno alone
+            if (!sock_read(s, &type, 1)) {
+                if ((errno == EAGAIN || errno == EWOULDBLOCK) && watching_.load()) continue;  // nothing changed
+                break;
+            }
+#endif
             if (type == 0) {                                   // FramebufferUpdate
                 if (!sock_read(s, b, 3)) break;
                 int n = be16(b + 1);
@@ -1357,12 +1676,14 @@ void WindowStreamer::vnc_loop() {
         vnc_live_.store(false);
         vnc_sock_ = static_cast<uintptr_t>(INVALID_SOCKET);
         closesocket(s);
-        for (int i = 0; i < 10 && running_.load(); ++i) Sleep(100);
+        for (int i = 0; i < 10 && running_.load(); ++i) wsm::sleep_ms(100);
     }
 }
 
 void WindowStreamer::capture_loop() {
+#ifdef _WIN32
     SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_ABOVE_NORMAL);
+#endif   // Linux: left at normal (raising it, nice < 0, needs CAP_SYS_NICE)
     std::vector<uint8_t> shot, crop;                 // shot: screendump pixels (RGB)
     uint64_t shot_seq = 0;                           // the dump_loop frame in `shot`
     std::map<uint32_t, std::vector<uint8_t>> prev;   // last presented pixels per window
@@ -1409,8 +1730,13 @@ void WindowStreamer::capture_loop() {
         // gave ~23 (43 ms each, a 6 MB file per frame). VNC is used throughout, screendumps only
         // without it; WSM_STREAM_SCREENDUMPS=1 brings back the screendumps after input.
         static const bool dumps_after_input = [] {
+#ifdef _WIN32
             char v[4]{};
             return GetEnvironmentVariableA("WSM_STREAM_SCREENDUMPS", v, sizeof(v)) > 0 && v[0] == '1';
+#else
+            const std::string v = wsm::get_env("WSM_STREAM_SCREENDUMPS");
+            return !v.empty() && v[0] == '1';
+#endif
         }();
         const bool vnc = vnc_live_.load() && !(typing && dumps_after_input);
         int bpp = 4;                                  // VNC: B,G,R,X   screendump: R,G,B
@@ -1425,7 +1751,7 @@ void WindowStreamer::capture_loop() {
             src = fb_.data(); fw = fb_w_; fh = fb_h_;
             dx0 = dirty_x0_; dy0 = dirty_y0_; dx1 = dirty_x1_; dy1 = dirty_y1_;
             dirty_x0_ = dirty_y0_ = INT_MAX; dirty_x1_ = dirty_y1_ = 0;
-            if (fw <= 0 || fh <= 0) { fb_lock.unlock(); Sleep(50); continue; }
+            if (fw <= 0 || fh <= 0) { fb_lock.unlock(); wsm::sleep_ms(50); continue; }
             if (now_ms() - last_full > 2000) { dx0 = 0; dy0 = 0; dx1 = fw; dy1 = fh; last_full = now_ms(); }
         } else {
             // The newest screendump from dump_loop (it already captures the next one meanwhile).
@@ -1669,14 +1995,18 @@ void WindowStreamer::queue_abs(int gx, int gy, bool urgent) {
 }
 
 void WindowStreamer::input_loop() {
+#ifdef _WIN32
     SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_ABOVE_NORMAL);
+#endif   // Linux: left at normal (raising it, nice < 0, needs CAP_SYS_NICE)
     // Its own QMP connection, kept open: every key and click paid a connect and handshake.
     const std::string vmd = root_ + wsm::host_path("\\runtime\\reims-ctl\\vms\\wsm-default");
     wsm::core::QmpSession qmp(vmd + wsm::host_path("\\wsm-in.sock"), vmd + wsm::host_path("\\qmp.sock"));
     std::set<std::string> held_keys;
     InputCadence cadence;
+#ifdef _WIN32
     HANDLE input_timer = CreateWaitableTimerExW(nullptr, nullptr, CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, TIMER_ALL_ACCESS);
     if (!input_timer) input_timer = CreateWaitableTimerW(nullptr, FALSE, nullptr);
+#endif
     while (running_.load()) {
         std::deque<std::string> batch;
         {
@@ -1688,9 +2018,13 @@ void WindowStreamer::input_loop() {
         for (const auto& events : synchronized_input_batches(batch)) {
             const auto delay = cadence.wait_ms(events, now_ms());
             if (delay > 0) {
+#ifdef _WIN32
                 LARGE_INTEGER due{}; due.QuadPart = -delay * 10000;
                 if (input_timer && SetWaitableTimer(input_timer, &due, 0, nullptr, nullptr, FALSE)) WaitForSingleObject(input_timer, static_cast<DWORD>(delay + 20));
                 else Sleep(static_cast<DWORD>(delay));
+#else
+                wsm::sleep_ms(static_cast<uint64_t>(delay));   // Linux sleeps are already high resolution
+#endif
             }
             std::string resp;
             const auto key = input_key_code(events);
@@ -1702,7 +2036,7 @@ void WindowStreamer::input_loop() {
             const std::string cmd = "{\"execute\":\"input-send-event\",\"arguments\":{\"events\":[" + events + "]}}";
             bool delivered = qmp.execute(cmd, resp, 3000);
             for (int retry = 0; !delivered && retry < 2 && running_.load(); ++retry) {
-                Sleep(50);
+                wsm::sleep_ms(50);
                 delivered = qmp.execute(cmd, resp, 3000);
             }
             if (!delivered) {
@@ -1718,7 +2052,9 @@ void WindowStreamer::input_loop() {
             }
         }
     }
+#ifdef _WIN32
     if (input_timer) CloseHandle(input_timer);
+#endif
 }
 
 bool WindowStreamer::on_mouse_move(const proto::InputMouseMoveEvent& ev) {
@@ -1781,7 +2117,22 @@ bool WindowStreamer::on_scroll(const proto::InputScrollEvent& ev) {
 
 // Releases in the runtime what it holds but Windows no longer does (all = everything held).
 void WindowStreamer::release_held_input(bool all, const std::string& except_key, int except_button) {
+#ifdef _WIN32
     auto down = [](int vk) { return (GetAsyncKeyState(vk) & 0x8000) != 0; };
+#else
+    // Mouse buttons: as the compositor sees them. Keys: Linux has no desktop-wide key state, so
+    // a key counts as held until its release arrives or focus leaves the app windows
+    // (on_focus_lost releases everything then).
+    int pointer_x = 0, pointer_y = 0;
+    uint32_t pressed = 0;
+    compositor_.pointer_state(pointer_x, pointer_y, pressed);
+    auto down = [pressed](int vk) {
+        if (vk == static_cast<int>(VK_LBUTTON)) return (pressed & 1u) != 0;
+        if (vk == static_cast<int>(VK_RBUTTON)) return (pressed & 2u) != 0;
+        if (vk == static_cast<int>(VK_MBUTTON)) return (pressed & 4u) != 0;
+        return true;
+    };
+#endif
     std::vector<std::string> keys;
     std::vector<const char*> buttons;
     {
@@ -1794,8 +2145,12 @@ void WindowStreamer::release_held_input(bool all, const std::string& except_key,
                 ++it;
             }
         }
+#ifdef _WIN32
         // GetAsyncKeyState reads the physical buttons; Windows' button swap maps them.
         const bool swap = GetSystemMetrics(SM_SWAPBUTTON) != 0;
+#else
+        const bool swap = false;   // GDK's buttons are already after the desktop's left-handed swap
+#endif
         const int vks[3] = {swap ? VK_RBUTTON : VK_LBUTTON, swap ? VK_LBUTTON : VK_RBUTTON, VK_MBUTTON};
         const char* names[3] = {"left", "right", "middle"};
         for (int b = 0; b < 3; ++b) {
@@ -1922,7 +2277,9 @@ int WindowStreamer::hit_caption(uint64_t window_id, int x, int y) {
 }
 
 void WindowStreamer::dump_loop() {
+#ifdef _WIN32
     SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_ABOVE_NORMAL);
+#endif   // Linux: left at normal (raising it, nice < 0, needs CAP_SYS_NICE)
     // Its own QMP connection, kept open (a new one per screendump cost a handshake per frame).
     const std::string vmd = root_ + wsm::host_path("\\runtime\\reims-ctl\\vms\\wsm-default");
     wsm::core::QmpSession qmp(vmd + wsm::host_path("\\wsm-cap.sock"), vmd + wsm::host_path("\\qmp.sock"));
@@ -1939,17 +2296,17 @@ void WindowStreamer::dump_loop() {
         }
         std::string err;
         const int64_t td = now_ms();
-        if (!qmp.capture_screendump_ppm(ppm_path_, err)) { Sleep(300); continue; }
+        if (!qmp.capture_screendump_ppm(ppm_path_, err)) { wsm::sleep_ms(300); continue; }
         diag_dump_ms_.store(now_ms() - td);
         std::ifstream f(ppm_path_, std::ios::binary);
-        if (!f) { Sleep(50); continue; }
+        if (!f) { wsm::sleep_ms(50); continue; }
         std::string magic; int w = 0, h = 0, maxv = 0;
         f >> magic >> w >> h >> maxv;
         f.get();
-        if (magic != "P6" || w <= 0 || h <= 0) { Sleep(50); continue; }
+        if (magic != "P6" || w <= 0 || h <= 0) { wsm::sleep_ms(50); continue; }
         px.resize(static_cast<size_t>(w) * h * 3);
         f.read(reinterpret_cast<char*>(px.data()), static_cast<std::streamsize>(px.size()));
-        if (!f) { Sleep(20); continue; }
+        if (!f) { wsm::sleep_ms(20); continue; }
         {
             std::lock_guard<std::mutex> lk(dump_mu_);
             dump_px_.swap(px);
@@ -2010,14 +2367,25 @@ void WindowStreamer::menubar_loop() {
     int64_t last_fit = 0;
     int64_t edge_since = 0, edge_last = 0;   // pointer resting against the top edge (no room above the window)
     while (running_.load()) {
-        Sleep(40);
+        wsm::sleep_ms(40);
         if (now_ms() - last_fit > 1000) { last_fit = now_ms(); fit_offscreen_windows(); }
         const uint64_t fid = focused_host_id_.load();
         const float k = compositor_.ui_scale();
+#ifdef _WIN32
         POINT cur{};
         GetCursorPos(&cur);
         RECT wa{};
         SystemParametersInfoW(SPI_GETWORKAREA, 0, &wa, 0);
+#else
+        // The compositor's last look at the desktop (only its GTK thread may ask GDK). Pointer
+        // unknown (Wayland, outside our windows): far from the strip, which then stays hidden.
+        POINT cur{INT_MIN, INT_MIN};
+        RECT wa{};
+        int px = 0, py = 0, wl = 0, wt = 0, wr = 0, wb = 0;
+        uint32_t buttons = 0;
+        if (compositor_.pointer_state(px, py, buttons)) cur = {px, py};
+        if (compositor_.work_area(wl, wt, wr, wb)) wa = {wl, wt, wr, wb};
+#endif
         // Before taking mu_: the compositor's lock is held while it moves windows, and a move
         // calls back into this class (mu_). Asking it under mu_ deadlocked both (wsmd hung).
         int left = 0, top = 0, right = 0, bottom = 0;
@@ -2140,7 +2508,14 @@ bool WindowStreamer::on_window_action(const proto::WindowActionEvent& ev) {
     if (ev.action == static_cast<uint32_t>(proto::WindowActionKind::Focus) && app_layer(g.layer) && !g.bundle.empty()) {
         // A real pointer press can focus naturally; injecting another click first
         // would turn an ordinary title-bar click into a double-click.
+#ifdef _WIN32
         if (!(GetAsyncKeyState(VK_LBUTTON) & 0x8000) && !(GetAsyncKeyState(VK_RBUTTON) & 0x8000)) focus_guest_window(g);
+#else
+        int px = 0, py = 0;
+        uint32_t buttons = 0;
+        compositor_.pointer_state(px, py, buttons);
+        if (!(buttons & 3u)) focus_guest_window(g);   // neither left nor right held
+#endif
         return true;
     }
     if (ev.action == static_cast<uint32_t>(proto::WindowActionKind::Move)) {
@@ -2236,7 +2611,7 @@ void WindowStreamer::request_place(const Place& p) {
     std::thread([this] {
         for (;;) {
             // Windows sends a few sizes in a row (Snap animates): act on the last one.
-            Sleep(150);
+            wsm::sleep_ms(150);
             Place next;
             {
                 std::lock_guard<std::mutex> lk(mu_);
@@ -2256,7 +2631,7 @@ void WindowStreamer::drag_place(const Place& p) {
         std::lock_guard<std::mutex> hk(held_mu_);
         if (!held_buttons_) break;
         if (i == 39) return;
-        Sleep(50);
+        wsm::sleep_ms(50);
     }
     GuestWin g;
     int sw = 0, sh = 0;
@@ -2280,7 +2655,7 @@ void WindowStreamer::drag_place(const Place& p) {
     };
     auto wait_for = [&](auto done) {
         for (int i = 0; i < 30; ++i) {
-            Sleep(50);
+            wsm::sleep_ms(50);
             GuestWin c;
             if (!current(c)) return false;
             g = c;
@@ -2304,18 +2679,18 @@ void WindowStreamer::drag_place(const Place& p) {
         // landed where the previous drag had ended (the left edge was dragged twice, down to
         // the app's minimum size), and macOS picks the resize cursor on hover.
         queue_abs(sx + (sx > ex ? 1 : sx < ex ? -1 : 0), sy + (sy > ey ? 1 : sy < ey ? -1 : 0));
-        Sleep(80);
+        wsm::sleep_ms(80);
         queue_abs(sx, sy);
-        Sleep(60);
+        wsm::sleep_ms(60);
         queue_events(down);
-        Sleep(30);
+        wsm::sleep_ms(30);
         for (int s = 1; s <= kSteps; ++s) {
-            Sleep(16);
+            wsm::sleep_ms(16);
             queue_abs(sx + (ex - sx) * s / kSteps, sy + (ey - sy) * s / kSteps);
         }
-        Sleep(60);
+        wsm::sleep_ms(60);
         queue_events(up);
-        Sleep(60);
+        wsm::sleep_ms(60);
         {
             std::lock_guard<std::mutex> lk(mu_);
             if (resize_window_ == (kIdBase | p.wid)) resize_window_ = 0;
@@ -2409,7 +2784,7 @@ void WindowStreamer::leave_native_fullscreen() {
             // macOS animates out of the Space (~1 s); then the user still gets a fullscreen app,
             // WSM's own (the Mac window fills the screen, the Windows window the monitor).
             for (int i = 0; i < 40; ++i) {
-                Sleep(100);
+                wsm::sleep_ms(100);
                 GuestWin g;
                 if (!lookup(id, g)) return;
                 std::lock_guard<std::mutex> lk(mu_);
@@ -2420,7 +2795,7 @@ void WindowStreamer::leave_native_fullscreen() {
             GuestWin last;
             int64_t still_since = now_ms();
             for (int i = 0; i < 60 && now_ms() - still_since < 900; ++i) {
-                Sleep(100);
+                wsm::sleep_ms(100);
                 GuestWin g;
                 if (!lookup(id, g)) return;
                 if (g.x != last.x || g.y != last.y || g.w != last.w || g.h != last.h) { last = g; still_since = now_ms(); }

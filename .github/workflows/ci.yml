@@ -73,8 +73,9 @@ jobs:
         run: cmake --build build/ci --parallel
       # The compositor test opens real windows: an X server without a window manager runs it
       # (it notes that fullscreen goes unconfirmed there). Nothing boots macOS.
+      # wsm_core_tests needs KVM and a Vulkan GPU, which runners lack (the Windows job skips it too).
       - name: Run tests
-        run: xvfb-run -a ctest --test-dir build/ci --output-on-failure
+        run: xvfb-run -a ctest --test-dir build/ci --output-on-failure -E "^wsm_core_tests$"
       - name: Install into a temporary prefix
         run: |
           LSM_BUILD_DIR=build/ci scripts/install.sh --no-deps --no-reims --prefix "$RUNNER_TEMP/prefix" --root "$RUNNER_TEMP/root"

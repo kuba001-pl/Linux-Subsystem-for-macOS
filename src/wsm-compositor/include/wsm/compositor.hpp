@@ -107,6 +107,17 @@ public:
     bool window_screen_rect(uint64_t window_id, int& left, int& top, int& right, int& bottom) const;
     // Puts an app window into Windows fullscreen or takes it out (as its green button does).
     void set_fullscreen(uint64_t window_id, bool on);
+#ifndef _WIN32
+    // Linux: what the runtime reads on Windows with GetCursorPos, GetAsyncKeyState (mouse
+    // buttons) and SPI_GETWORKAREA, in window_screen_rect()'s pixels. Only the GTK thread may
+    // ask GDK: other threads get its last look (every 40 ms), and neither takes the window lock.
+    // pointer_state: buttons held (bit 0 left, 1 right, 2 middle); false when the position is
+    // unknown (Wayland never tells where the pointer is outside our windows), `buttons` then
+    // still the best known.
+    bool pointer_state(int& x, int& y, uint32_t& buttons) const;
+    // The primary monitor's work area (Wayland: the whole monitor); false before start().
+    bool work_area(int& left, int& top, int& right, int& bottom) const;
+#endif
 
 private:
     struct Impl;

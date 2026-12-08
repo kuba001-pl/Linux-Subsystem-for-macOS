@@ -180,6 +180,48 @@ struct RootlessCompositor::Impl {
     bool accepting = false;          // post() queues work (under post_mutex): between start and shutdown
     std::set<guint> timers;          // GTK thread only: removed at shutdown, so none outlives Impl
 
+    // Desktop state for pointer_state() / work_area(): written on the GTK thread, read from any.
+    mutable std::mutex desk_mutex;
+    std::thread::id gtk_thread_id;   // (desk_mutex)
+    bool have_pointer = false, have_workarea = false;
+    int pointer_x = 0, pointer_y = 0;
+    uint32_t pointer_buttons = 0;
+    GdkRectangle workarea{};
+    unsigned desk_ticks = 0;         // GTK thread only
+
+    // GTK thread. Root-window coordinates are the desktop's on X11; Wayland only has the buttons.
+    void refresh_pointer() {
+        GdkDisplay* display = gdk_display_get_default();
+        GdkSeat* seat = display ? gdk_display_get_default_seat(display) : nullptr;
+        GdkDevice* pointer = seat ? gdk_seat_get_pointer(seat) : nullptr;
+        GdkWindow* root = gdk_get_default_root_window();
+        if (!pointer || !root) return;
+        int x = 0, y = 0;
+        GdkModifierType mask{};
+        gdk_window_get_device_position(root, pointer, &x, &y, &mask);
+        uint32_t buttons = 0;
+        if (mask & GDK_BUTTON1_MASK) buttons |= 1u;
+        if (mask & GDK_BUTTON3_MASK) buttons |= 2u;
+        if (mask & GDK_BUTTON2_MASK) buttons |= 4u;
+        std::lock_guard<std::mutex> lock(desk_mutex);
+        have_pointer = x11;
+        pointer_x = x; pointer_y = y; pointer_buttons = buttons;
+    }
+
+    // GTK thread. SPI_GETWORKAREA's monitor: the primary one, or the first.
+    void refresh_workarea() {
+        GdkDisplay* display = gdk_display_get_default();
+        if (!display) return;
+        GdkMonitor* monitor = gdk_display_get_primary_monitor(display);
+        if (!monitor && gdk_display_get_n_monitors(display) > 0) monitor = gdk_display_get_monitor(display, 0);
+        if (!monitor) return;
+        GdkRectangle r{};
+        gdk_monitor_get_workarea(monitor, &r);
+        std::lock_guard<std::mutex> lock(desk_mutex);
+        workarea = r;
+        have_workarea = r.width > 0 && r.height > 0;
+    }
+
     // Runs fn on the GTK thread later (PostMessage semantics, also from the GTK thread itself).
     // Nothing is queued once shutdown has begun, so no job can outlive the GTK thread's drain.
     bool post(std::function<void()> fn) {
@@ -988,6 +1030,29 @@ bool RootlessCompositor::window_screen_rect(uint64_t window_id, int& left, int& 
     return true;
 }
 
+bool RootlessCompositor::pointer_state(int& x, int& y, uint32_t& buttons) const {
+    bool on_gtk_thread = false;
+    {
+        std::lock_guard<std::mutex> lock(impl_->desk_mutex);
+        on_gtk_thread = impl_->running.load() && impl_->gtk_thread_id == std::this_thread::get_id();
+    }
+    // Input callbacks run on the GTK thread: they see the pointer as it is now.
+    if (on_gtk_thread) impl_->refresh_pointer();
+    std::lock_guard<std::mutex> lock(impl_->desk_mutex);
+    buttons = impl_->pointer_buttons;
+    if (!impl_->have_pointer) return false;
+    x = impl_->pointer_x; y = impl_->pointer_y;
+    return true;
+}
+
+bool RootlessCompositor::work_area(int& left, int& top, int& right, int& bottom) const {
+    std::lock_guard<std::mutex> lock(impl_->desk_mutex);
+    if (!impl_->have_workarea) return false;
+    const GdkRectangle& r = impl_->workarea;
+    left = r.x; top = r.y; right = r.x + r.width; bottom = r.y + r.height;
+    return true;
+}
+
 bool RootlessCompositor::start(InputCallbacks callbacks, std::string& err) {
     if (impl_->running.load()) return true;
     if (impl_->gtk_thread.joinable()) impl_->gtk_thread.join();
@@ -1009,6 +1074,16 @@ bool RootlessCompositor::start(InputCallbacks callbacks, std::string& err) {
         impl->x11 = GDK_IS_X11_DISPLAY(display);
 #endif
         impl->backend_name = std::string("GTK3/Cairo on ") + (impl->x11 ? "X11" : "Wayland");
+        { std::lock_guard<std::mutex> desk(impl->desk_mutex); impl->gtk_thread_id = std::this_thread::get_id(); }
+        impl->refresh_pointer();
+        impl->refresh_workarea();
+        // The runtime's menu bar strip follows the pointer (40 ms, as its own loop); the work
+        // area changes rarely (a panel moved), so once a second.
+        impl->add_timer(40, [impl]() -> bool {
+            impl->refresh_pointer();
+            if (++impl->desk_ticks % 25 == 0) impl->refresh_workarea();
+            return true;
+        });
         { std::lock_guard<std::mutex> gate(impl->post_mutex); impl->accepting = true; }
         impl->running.store(true);
         ready.set_value({});
@@ -1022,6 +1097,7 @@ bool RootlessCompositor::start(InputCallbacks callbacks, std::string& err) {
         { std::lock_guard<std::mutex> gate(impl->post_mutex); impl->accepting = false; }
         for (guint id : impl->timers) g_source_remove(id);
         impl->timers.clear();
+        { std::lock_guard<std::mutex> desk(impl->desk_mutex); impl->have_pointer = impl->have_workarea = false; }
         std::unordered_map<uint64_t, std::unique_ptr<WindowEntry>> closing;
         {
             std::lock_guard<std::recursive_mutex> lock(impl->mutex);
