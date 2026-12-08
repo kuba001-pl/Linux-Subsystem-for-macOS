@@ -30,10 +30,11 @@ constexpr const wchar_t* kHost = L"api.github.com";
 constexpr const wchar_t* kLatestPath = L"/repos/mxhm11cr/WSM/releases/latest";
 #else
 constexpr const char* kHost = "api.github.com";
-constexpr const char* kLatestPath = "/repos/mxhm11cr/WSM/releases/latest";
+// LSM's own releases: WSM's are Windows installers.
+constexpr const char* kLatestPath = "/repos/kuba001-pl/Linux-Subsystem-for-macOS/releases/latest";
 // Where a person gets the newest release; LSM itself never downloads or runs it.
-constexpr const char* kReleasePage = "https://github.com/mxhm11cr/WSM/releases/latest";
-constexpr const char* kTarballPrefix = "https://api.github.com/repos/mxhm11cr/WSM/tarball/";
+constexpr const char* kReleasePage = "https://github.com/kuba001-pl/Linux-Subsystem-for-macOS/releases/latest";
+constexpr const char* kTarballPrefix = "https://api.github.com/repos/kuba001-pl/Linux-Subsystem-for-macOS/tarball/";
 #endif
 constexpr const char* kWingetId = "mxhm11cr.WSM";
 
@@ -464,8 +465,8 @@ bool Updater::install(std::string& error) {
     // Linux: LSM never downloads or runs an installer. Updating means installing the new release
     // the way LSM was installed, which is the person's own step: the release page opens in the
     // browser and the answer says what to do. Nothing was installed, so this returns false.
-    error = "LSM " + s.latest + " is available. LSM doesn't install updates by itself on Linux: quit LSM, then install "
-            "the new release from " + kReleasePage + " the same way you installed LSM. The macOS runtime, apps and "
+    error = "LSM " + s.latest + " is available. LSM doesn't install updates by itself on Linux: quit LSM, get the "
+            "new release from " + kReleasePage + " and run scripts/install.sh in it. The macOS runtime, apps and "
             "settings stay.";
     if (const std::string opener = wsm::core::find_executable_in_path("xdg-open"); !opener.empty()) {
         wsm::core::SpawnOptions options;
