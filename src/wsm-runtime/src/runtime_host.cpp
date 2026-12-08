@@ -163,7 +163,12 @@ bool RuntimeHost::ensure_running(std::string& err, uint64_t* took_ms) {
             log_file.seekg(end > std::streamoff(8192) ? end - std::streamoff(8192) : std::streampos(0));
             tail.assign(std::istreambuf_iterator<char>(log_file), {});
         }
+#ifdef _WIN32
         if (tail.find("WHPX: Unexpected VP exit code 4") == std::string::npos) {
+#else
+        // KVM's counterpart: QEMU stops a guest for good after a KVM internal error.
+        if (tail.find("KVM internal error") == std::string::npos) {
+#endif
             err = "The macOS runtime remains paused. Save a diagnostic report in Settings.";
             return false;
         }
