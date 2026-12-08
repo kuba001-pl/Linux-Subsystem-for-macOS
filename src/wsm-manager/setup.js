@@ -71,7 +71,7 @@ const VIEWS = {
       <div class="features">
         <div class="feature"><div class="fi">${ICON.window}</div><b>Its own window</b><span>Each app on your desktop, never a Mac screen.</span></div>
         ${ON_LINUX
-          ? `<div class="feature"><div class="fi">${ICON.start}</div><b>App menu and dock</b><span>Each app in your app menu, ready to pin.</span></div>`
+          ? `<div class="feature"><div class="fi">${ICON.start}</div><b>App menu</b><span>Each app in your app menu, ready to pin to your dock.</span></div>`
           : `<div class="feature"><div class="fi">${ICON.start}</div><b>Start and taskbar</b><span>Desktop icons, Start entries, pin to the taskbar.</span></div>`}
         <div class="feature"><div class="fi">${ICON.moon}</div><b>Rests when idle</b><span>Sleeps when you're done, wakes in seconds.</span></div>
       </div>`;
