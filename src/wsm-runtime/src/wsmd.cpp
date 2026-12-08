@@ -431,11 +431,7 @@ bool export_diagnostics(const std::string& root, std::string& out_path) {
         return d.size() > max ? d.substr(d.size() - max) : d;
     };
     std::ostringstream r;
-#ifdef _WIN32
     r << kBrand << " diagnostic report\n\n";
-#else
-    r << "LSM diagnostic report\n\n";
-#endif
     r << "Daemon build: " << wsm::kWsmVersion << " / desktop-recovery / paced-input / system-apps (" << __DATE__ << " " << __TIME__ << ")\n";
 #ifdef _WIN32
     MEMORYSTATUSEX ms{}; ms.dwLength = sizeof(ms); GlobalMemoryStatusEx(&ms);

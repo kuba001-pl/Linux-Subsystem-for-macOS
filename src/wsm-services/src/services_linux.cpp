@@ -59,11 +59,8 @@ bool ClipboardBridge::start(TextCallback on_host_clipboard_change) {
     }
     impl_->running.store(true);
     impl_->thread = std::thread([this]() {
-        while (!impl_->stop_requested.load()) {
-            for (int i = 0; i < 4 && !impl_->stop_requested.load(); ++i) {
-                std::this_thread::sleep_for(std::chrono::milliseconds(100));
-            }
-            if (impl_->stop_requested.load()) break;
+        // A change on the host clipboard: hand the new text to the guest.
+        auto check = [this] {
             uint64_t generation = 0;
             { std::lock_guard<std::mutex> lk(impl_->mu); generation = impl_->generation; }
             std::string current = get_host_text();
@@ -78,10 +75,35 @@ bool ClipboardBridge::start(TextCallback on_host_clipboard_change) {
                     changed = true;
                 }
             }
-            if (changed && impl_->on_change) {
-                impl_->on_change(current);
-            }
+            if (changed && impl_->on_change) impl_->on_change(current);
+        };
+        // Wayland: wl-paste tells us about each change (it runs `wc -c` on the new contents,
+        // one line per change; wc reads them all, so wl-paste never writes into a closed pipe).
+        // Without the desktop's data-control support it exits at once, and we poll instead,
+        // as on X11.
+        wsm::core::ChildProcess watch;
+        bool watching = false;
+        if (is_wayland_session() && cmd_exists("wl-paste") && cmd_exists("wc")) {
+            wsm::core::SpawnOptions options;
+            options.capture_output = true;
+            options.merge_stderr = false;
+            watching = watch.spawn({"wl-paste", "--watch", "wc", "-c"}, options);
         }
+        while (!impl_->stop_requested.load()) {
+            if (watching) {
+                std::string lines;
+                const long n = watch.read(lines, 200);
+                if (n < 0) { watch.wait(1000); watching = false; continue; }   // watcher gone: poll
+                if (n > 0) check();
+                continue;
+            }
+            for (int i = 0; i < 4 && !impl_->stop_requested.load(); ++i) {
+                std::this_thread::sleep_for(std::chrono::milliseconds(100));
+            }
+            if (impl_->stop_requested.load()) break;
+            check();
+        }
+        if (watching) { watch.kill(15); watch.wait(2000); }
         impl_->running.store(false);
     });
     return true;

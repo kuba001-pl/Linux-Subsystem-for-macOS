@@ -12,6 +12,7 @@
 #include <sys/wait.h>
 #include <unistd.h>
 
+#include <cctype>
 #include <chrono>
 #include <cstring>
 #include <deque>
@@ -438,7 +439,18 @@ bool VmManager::force_terminate() {
     return true;
 }
 
+namespace {
+// A snapshot name goes into QMP's JSON and the monitor's command line: plain characters only.
+bool safe_snapshot_tag(const std::string& tag) {
+    if (tag.empty() || tag.size() > 64) return false;
+    for (unsigned char c : tag)
+        if (!std::isalnum(c) && c != '.' && c != '_' && c != '-') return false;
+    return true;
+}
+} // namespace
+
 bool VmManager::save_snapshot(const std::string& tag, std::string& err) {
+    if (!safe_snapshot_tag(tag)) { err = "Snapshot names may use letters, digits, '.', '_' and '-'."; return false; }
     std::string resp;
     std::string cmd = "{\"execute\":\"human-monitor-command\",\"arguments\":{\"command-line\":\"savevm " + tag + "\"}}";
     if (!send_qmp_command(cmd, resp)) {
@@ -449,6 +461,7 @@ bool VmManager::save_snapshot(const std::string& tag, std::string& err) {
 }
 
 bool VmManager::load_snapshot(const std::string& tag, std::string& err) {
+    if (!safe_snapshot_tag(tag)) { err = "Snapshot names may use letters, digits, '.', '_' and '-'."; return false; }
     std::string resp;
     std::string cmd = "{\"execute\":\"human-monitor-command\",\"arguments\":{\"command-line\":\"loadvm " + tag + "\"}}";
     if (!send_qmp_command(cmd, resp)) {
