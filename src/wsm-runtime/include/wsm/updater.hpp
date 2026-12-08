@@ -11,6 +11,10 @@
 // Either way the installer replaces WSM's program files only; the macOS runtime, apps and
 // settings stay. The runtime has to be stopped first (the installer refuses otherwise), and
 // WSM Manager is opened again afterwards.
+//
+// Linux: the same release check, but LSM never downloads or runs an installer. install() opens
+// the release page and says how to update (install the new release as LSM was installed), and
+// automatic updates only check. installer_url is the release's source archive there.
 #include <atomic>
 #include <cstdint>
 #include <mutex>
