@@ -91,6 +91,8 @@ button, a, input { font: inherit; color: inherit; }
 button { cursor: default; }
 svg { width: 16px; height: 16px; fill: none; stroke: currentColor; stroke-width: 1.6; stroke-linecap: round; stroke-linejoin: round; }
 :focus-visible { outline: 2px solid var(--accent); outline-offset: 3px; border-radius: var(--r-sm); }
+/* Headings get focus from script so screen readers announce a new step; they aren't controls. */
+[tabindex="-1"]:focus-visible { outline: none; }
 
 /* ---------- ambient aurora (behind the content well) ---------- */
 .aurora { position: fixed; inset: -20%; z-index: -1; pointer-events: none; filter: blur(70px); opacity: .9; }

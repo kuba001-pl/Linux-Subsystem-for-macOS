@@ -133,7 +133,8 @@ done
 
 # Desktop Entry Exec: the path in double quotes (the spec's reserved characters are refused above).
 MANAGER_EXEC="\"$PREFIX/bin/LsmManager\""
-DESKTOP_FILE="$PREFIX/share/applications/lsm.desktop"
+# Named after LsmManager's application id: Wayland desktops find a window's icon and name by it.
+DESKTOP_FILE="$PREFIX/share/applications/io.github.lsm.Manager.desktop"
 say "Adding LSM to your app menu ($DESKTOP_FILE)"
 if [[ $DRY == 1 ]]; then
   echo "+ write $DESKTOP_FILE"

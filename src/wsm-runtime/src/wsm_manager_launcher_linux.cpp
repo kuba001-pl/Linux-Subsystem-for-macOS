@@ -259,8 +259,8 @@ void activate(GtkApplication* app, gpointer user_data) {
     gtk_window_set_geometry_hints(GTK_WINDOW(window), nullptr, &min, GDK_HINT_MIN_SIZE);
     // The installed icon theme's "lsm", else the image shipped with the UI.
     gtk_window_set_icon_name(GTK_WINDOW(window), "lsm");
-    for (const auto& icon : {exe_dir() / ".." / "share" / "lsm" / "ui" / "wsm.png",
-                             std::filesystem::path(wsm::core::resolve_wsm_root()) / "src" / "wsm-manager" / "wsm.png"}) {
+    const std::filesystem::path root = wsm::core::resolve_wsm_root();
+    for (const auto& icon : {root / "ui" / "wsm.png", root / "src" / "wsm-manager" / "wsm.png"}) {
         std::error_code ec;
         if (std::filesystem::exists(icon, ec)) { gtk_window_set_icon_from_file(GTK_WINDOW(window), icon.c_str(), nullptr); break; }
     }
@@ -307,7 +307,7 @@ void activate(GtkApplication* app, gpointer user_data) {
 int main(int argc, char** argv) {
     bool settings = false;
     for (int i = 1; i < argc; ++i) if (std::string(argv[i]) == "--settings") settings = true;
-    g_set_prgname("lsm");   // WM_CLASS / app id: matches the installed lsm.desktop
+    g_set_prgname("lsm");   // WM_CLASS on X11 (the menu entry's StartupWMClass); Wayland uses the app id below
     ensure_lsmd_running();
     // One LSM window: a second start raises the first.
     GtkApplication* app = gtk_application_new("io.github.lsm.Manager", G_APPLICATION_DEFAULT_FLAGS);
