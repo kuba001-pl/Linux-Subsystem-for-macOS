@@ -17,7 +17,21 @@
 #include "wsm/drive_kind.hpp"
 #include "wsm/vm_guest_detect.hpp"
 
+#ifdef _WIN32
 #include <windows.h>
+#else
+#include "wsm/paths.hpp"
+#include "wsm/posix_process.hpp"
+#include <fcntl.h>
+#include <sys/random.h>
+#include <sys/stat.h>
+#include <sys/statvfs.h>
+#include <unistd.h>
+#include <cctype>
+#include <cerrno>
+#include <cstring>
+#include <ctime>
+#endif
 
 #include <chrono>
 #include <cstdlib>
@@ -55,6 +69,87 @@ constexpr const char* kColourFns =
 enum class Verdict { None, Green, Red };
 std::string read_all(const std::string& path);
 
+#ifndef _WIN32
+// GlobalMemoryStatusEx's counterpart from /proc/meminfo: physical memory, and what can still be
+// committed without the OOM killer (available memory plus free swap; Windows: the page file).
+bool host_memory(uint64_t& total_bytes, uint64_t& commit_available_bytes) {
+    std::ifstream meminfo("/proc/meminfo");
+    uint64_t total = 0, available = 0, swap_free = 0;
+    for (std::string key, unit; meminfo >> key;) {
+        uint64_t kb = 0;
+        if (!(meminfo >> kb)) break;
+        std::getline(meminfo, unit);
+        if (key == "MemTotal:") total = kb;
+        else if (key == "MemAvailable:") available = kb;
+        else if (key == "SwapFree:") swap_free = kb;
+    }
+    total_bytes = total * 1024;
+    commit_available_bytes = (available + swap_free) * 1024;
+    return total != 0;
+}
+
+// Free bytes for this user on the file system holding `path` (GetDiskFreeSpaceEx).
+bool free_bytes_at(const std::string& path, uint64_t& out) {
+    struct statvfs v{};
+    if (::statvfs(path.c_str(), &v) != 0) return false;
+    out = static_cast<uint64_t>(v.f_bavail) * v.f_frsize;
+    return true;
+}
+
+// The "drive" a path is on: the mount point of its file system ("/", "/home", "/mnt/data").
+std::string mount_point(const fs::path& path) {
+    std::error_code ec;
+    fs::path p = fs::absolute(path, ec).lexically_normal();
+    while (p.has_parent_path() && p != p.parent_path() && !fs::exists(p, ec)) p = p.parent_path();
+    struct stat here{};
+    if (::stat(p.c_str(), &here) != 0) return "/";
+    while (p.has_parent_path() && p != p.parent_path()) {
+        struct stat up{};
+        if (::stat(p.parent_path().c_str(), &up) != 0 || up.st_dev != here.st_dev) break;
+        p = p.parent_path();
+    }
+    return p.string();
+}
+
+// What the setup wizard shows names the Linux product. Every message is written once, for both
+// hosts, so it is translated here where it leaves the provisioner.
+std::string lsm_wording(std::string text) {
+    for (size_t at = 0; (at = text.find("WSM", at)) != std::string::npos; at += 3) {
+        const bool word = (at == 0 || !std::isalnum(static_cast<unsigned char>(text[at - 1]))) &&
+                          (at + 3 >= text.size() || !std::isalnum(static_cast<unsigned char>(text[at + 3])));
+        if (word) text.replace(at, 3, "LSM");
+    }
+    return text;
+}
+
+// The kernel's CSPRNG (getrandom), where Windows' std::random_device is rand_s.
+struct SystemRandom {
+    unsigned operator()() {
+        unsigned value = 0;
+        while (::getrandom(&value, sizeof(value), 0) != static_cast<ssize_t>(sizeof(value))) {}
+        return value;
+    }
+};
+
+// A secret file: created readable by this user only (0600), never world-readable for a moment.
+bool write_private_file(const std::string& path, const std::string& data) {
+    const int fd = ::open(path.c_str(), O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0600);
+    if (fd < 0) return false;
+    const bool ok = ::fchmod(fd, 0600) == 0 &&
+                    ::write(fd, data.data(), data.size()) == static_cast<ssize_t>(data.size());
+    ::close(fd);
+    return ok;
+}
+
+// A CreateProcess command line as argv. The shared ssh command lines name Windows' null device
+// for the known-hosts file; here that is /dev/null (a file called NUL would collect host keys).
+std::vector<std::string> quiet_args(const std::string& cmdline) {
+    auto args = wsm::core::split_command_line(cmdline);
+    for (auto& a : args) if (a == "UserKnownHostsFile=NUL") a = "UserKnownHostsFile=/dev/null";
+    return args;
+}
+#endif
+
 } // namespace
 
 const char* prov_state_name(ProvState s) {
@@ -90,8 +185,14 @@ Provisioner::~Provisioner() { if (worker_.joinable()) worker_.detach(); }
 void Provisioner::log(const std::string& line) const {
     fs::create_directories(root_ + wsm::host_path("\\logs"));
     std::ofstream f(root_ + wsm::host_path("\\logs\\provision.log"), std::ios::app);
+#ifdef _WIN32
     SYSTEMTIME st; GetLocalTime(&st);
     char ts[32]; snprintf(ts, sizeof(ts), "%02d:%02d:%02d ", st.wHour, st.wMinute, st.wSecond);
+#else
+    const std::time_t now = std::time(nullptr);
+    std::tm st{}; localtime_r(&now, &st);
+    char ts[32]; snprintf(ts, sizeof(ts), "%02d:%02d:%02d ", st.tm_hour, st.tm_min, st.tm_sec);
+#endif
     f << ts << line << "\n";
 }
 
@@ -113,6 +214,9 @@ ProvSnapshot Provisioner::snapshot() const { std::lock_guard<std::mutex> l(mu_);
 
 std::string Provisioner::to_json() const {
     auto s = snapshot();
+#ifndef _WIN32
+    s.title = lsm_wording(s.title); s.detail = lsm_wording(s.detail); s.error = lsm_wording(s.error);
+#endif
     std::ostringstream o;
     o << "{\"state\":\"" << prov_state_name(s.state) << "\",\"percent\":" << s.percent
       << ",\"title\":\"" << esc(s.title) << "\",\"detail\":\"" << esc(s.detail)
@@ -150,7 +254,11 @@ ProvPlan Provisioner::plan() const {
         std::getline(cfg, line);
         while (!line.empty() && (line.back() == '\r' || line.back() == ' ')) line.pop_back();
         if (!line.empty()) {
+#ifdef _WIN32
             const fs::path external = fs::u8path(line);
+#else
+            const fs::path external(line);   // narrow paths are UTF-8 here
+#endif
             const auto name = external.filename().string();
             if (name.find("-offline-installer.img") != std::string::npos && fs::is_regular_file(external, ec) &&
                 fs::file_size(external, ec) > 10ull * 1000 * 1000 * 1000) {
@@ -167,9 +275,14 @@ ProvPlan Provisioner::plan() const {
     p.download_bytes = p.reuse_installer ? 0 : 19700000000ull;
     p.disk_needed_bytes = (p.reuse_installer ? 0 : 19700000000ull) + 40000000000ull;
     const auto storage = runtime_storage_path(root_);
+#ifdef _WIN32
     p.drive = storage.root_name().string();
     ULARGE_INTEGER freeb{};
     if (GetDiskFreeSpaceExW(storage.c_str(), &freeb, nullptr, nullptr)) p.free_bytes = freeb.QuadPart;
+#else
+    p.drive = mount_point(storage);
+    free_bytes_at(p.drive, p.free_bytes);
+#endif
     p.minutes = p.reuse_installer ? 45 : 75;
     p.drive_kind = drive_kind(p.drive);
     if (p.drive_kind == "hdd" || p.drive_kind == "usb") {
@@ -194,6 +307,7 @@ static std::string start_failure_text(const std::string& out, const std::string&
         out.find("vkCreateInstance failed") != std::string::npos) {
         // WSM's runtime is an x64 program there, which loads x64 Vulkan drivers only: Microsoft's
         // compatibility pack brings one over Direct3D 12.
+#ifdef _WIN32
         if (wsm::core::host_is_arm64())
             return "WSM's macOS graphics need Vulkan, which this ARM PC doesn't offer to x64 programs yet. Install "
                    "\"OpenCL, OpenGL, and Vulkan Compatibility Pack\" from the Microsoft Store and the latest graphics "
@@ -201,15 +315,37 @@ static std::string start_failure_text(const std::string& out, const std::string&
         return "This PC's graphics driver has no Vulkan support, which WSM's macOS graphics need. Install the latest "
                "driver for your graphics card from Intel, AMD or NVIDIA (not \"Microsoft Basic Display Adapter\"), "
                "restart Windows and try again.";
+#else
+        return "No Vulkan driver was found, which LSM's macOS graphics need. Install your distribution's Vulkan "
+               "driver for your graphics card (vulkan-radeon or vulkan-intel from Mesa, or NVIDIA's own driver with "
+               "its Vulkan package) and the Vulkan loader (vulkan-icd-loader or libvulkan1), then try again.";
+#endif
     }
+#ifndef _WIN32
+    // QEMU's own words when KVM can't be used (no module, no access to /dev/kvm, vCPU refused).
+    if (out.find("Could not access KVM kernel module") != std::string::npos ||
+        out.find("failed to initialize kvm") != std::string::npos || out.find("kvm_init_vcpu") != std::string::npos)
+        return "QEMU couldn't use KVM. Turn on virtualization (Intel VT-x / AMD SVM) in the BIOS, load the kvm_intel or "
+               "kvm_amd module and make sure your user may open /dev/kvm (the kvm group), then try again.";
+#endif
     if (out.find("Failed to create a virtual processor") != std::string::npos ||
         out.find("Failed to enable nested virtualization") != std::string::npos)
+#ifdef _WIN32
         return "Windows refused to create the virtual CPU. Turn on virtualization (Intel VT-x / AMD SVM) in the BIOS, "
                "make sure Windows Hypervisor Platform is on and Windows is up to date, then restart and try again.";
+#else
+        return "KVM refused to create the virtual CPU. Turn on virtualization (Intel VT-x / AMD SVM) in the BIOS, "
+               "make sure the kvm_intel or kvm_amd module is loaded and no other hypervisor holds it, then try again.";
+#endif
     if (out.find("not enough memory") != std::string::npos || out.find("Cannot allocate memory") != std::string::npos ||
         out.find("failed to allocate") != std::string::npos)
+#ifdef _WIN32
         return "Windows didn't have enough free memory to start macOS. Close other programs or lower the memory in "
                "Settings > Resources, then try again.";
+#else
+        return "Linux didn't have enough free memory to start macOS. Close other programs or lower the memory in "
+               "Settings > Resources, then try again.";
+#endif
     return fallback;
 }
 
@@ -225,6 +361,7 @@ int Provisioner::reims(const std::string& args, std::string* out) const {
         }
     }
     std::string cmd = "\"" + reims_ctl_ + "\" " + args;
+#ifdef _WIN32
     SECURITY_ATTRIBUTES sa{sizeof(sa), nullptr, TRUE};
     HANDLE rd = nullptr, wr = nullptr;
     CreatePipe(&rd, &wr, &sa, 0);
@@ -252,6 +389,26 @@ int Provisioner::reims(const std::string& args, std::string* out) const {
     std::string acc; char chunk[4096]; DWORD n = 0;
     while (ReadFile(rd, chunk, sizeof(chunk), &n, nullptr) && n) {
         acc.append(chunk, n);
+#else
+    // The same program and arguments, run directly (no shell), with stdin empty (see above) and
+    // reims-ctl's data and cache folders in its own environment rather than this process's.
+    if (::access(reims_ctl_.c_str(), X_OK) != 0) {
+        log(std::string("could not start reims-ctl: ") + std::strerror(errno));
+        return -1;
+    }
+    wsm::core::SpawnOptions options;
+    options.cwd = root_;
+    options.capture_output = true;
+    options.env = {{"XDG_DATA_HOME", root_ + wsm::host_path("\\runtime")}, {"XDG_CACHE_HOME", root_ + wsm::host_path("\\cache")}};
+    wsm::core::ChildProcess child;
+    std::string spawn_error;
+    if (!child.spawn(wsm::core::split_command_line(cmd), options, &spawn_error)) {
+        log("could not start reims-ctl: " + spawn_error);
+        return -1;
+    }
+    std::string acc;
+    while (child.read(acc, -1) > 0) {
+#endif
         // Surface download progress lines ("... 41% ...") to the wizard.
         auto pct = acc.rfind('%');
         if (pct != std::string::npos && pct >= 2) {
@@ -268,10 +425,15 @@ int Provisioner::reims(const std::string& args, std::string* out) const {
             }
         }
     }
+#ifdef _WIN32
     CloseHandle(rd);
     WaitForSingleObject(pi.hProcess, INFINITE);
     DWORD code = 1; GetExitCodeProcess(pi.hProcess, &code);
     CloseHandle(pi.hProcess); CloseHandle(pi.hThread);
+#else
+    child.wait();
+    const int code = child.exit_code();
+#endif
     log("reims-ctl " + args + " -> " + std::to_string(code) + "\n" + acc.substr(acc.size() > 4000 ? acc.size() - 4000 : 0));
     if (out) *out = acc;
     return static_cast<int>(code);
@@ -305,11 +467,18 @@ bool Provisioner::recover_paused_setup_vm() {
 
 // Free bytes where the runtime's disk lives (a junction may point at another drive).
 uint64_t Provisioner::runtime_free_bytes() const {
+#ifdef _WIN32
     ULARGE_INTEGER freeb{};
     std::wstring dir = fs::path(vm_dir_).wstring();
     std::error_code ec;
     if (!fs::exists(vm_dir_, ec)) dir = runtime_storage_path(root_).wstring();
     if (GetDiskFreeSpaceExW(dir.c_str(), &freeb, nullptr, nullptr)) return freeb.QuadPart;
+#else
+    std::string dir = vm_dir_;   // statvfs follows a symbolic link to another file system
+    std::error_code ec;
+    if (!fs::exists(vm_dir_, ec)) dir = runtime_storage_path(root_).string();
+    if (uint64_t free_now = 0; free_bytes_at(dir, free_now)) return free_now;
+#endif
     return UINT64_MAX;
 }
 
@@ -318,7 +487,11 @@ uint64_t Provisioner::runtime_free_bytes() const {
 bool Provisioner::out_of_space(uint64_t reserve_bytes) {
     const uint64_t free_now = runtime_free_bytes();
     if (free_now == UINT64_MAX || free_now >= reserve_bytes) return false;
+#ifdef _WIN32
     const auto drive = runtime_storage_path(root_).root_name().string();
+#else
+    const auto drive = mount_point(runtime_storage_path(root_));
+#endif
     char gb[32]; snprintf(gb, sizeof(gb), "%.1f", static_cast<double>(free_now) / 1e9);
     char need[32]; snprintf(need, sizeof(need), "%.0f", static_cast<double>(reserve_bytes) / 1e9);
     fail("The drive " + drive + " is almost full (" + gb + " GB free). Free at least " + need +
@@ -383,7 +556,7 @@ bool Provisioner::guest_shell(const std::string& cmd, const std::string& failure
     for (int i = 0; i < 60; ++i) {
         std::vector<uint8_t> px; int w = 0, h = 0;
         if (screen_dump(px, w, h) && read_verdict(px, w, h) == Verdict::None) break;
-        Sleep(1000);
+        wsm::sleep_ms(1000);
     }
     if (!q.type_ascii_text(line + "\n")) {
         log("failed to send Recovery Terminal command");
@@ -418,12 +591,12 @@ static Verdict wait_verdict(Provisioner* self, const std::function<bool(std::vec
                           "{\"type\":\"abs\",\"data\":{\"axis\":\"x\",\"value\":1000}},"
                           "{\"type\":\"abs\",\"data\":{\"axis\":\"y\",\"value\":1000}}]}}", response);
                 q.send_key_qcode("shift");
-                Sleep(1500);
+                wsm::sleep_ms(1500);
                 continue;   // re-read the woken screen at once
             }
         }
         if (tick) tick(t);
-        Sleep(3000);
+        wsm::sleep_ms(3000);
     }
     return Verdict::None;
 }
@@ -456,24 +629,24 @@ bool Provisioner::open_recovery_terminal() {
     auto dump = [this](std::vector<uint8_t>& p, int& w, int& h) { return screen_dump(p, w, h); };
     for (int attempt = 0; attempt < 4; ++attempt) {
         q.send_key_qcode("esc");
-        Sleep(800);
+        wsm::sleep_ms(800);
         if (!q.send_key_combo({"shift", "meta_l", "t"}, 100)) log("couldn't send Recovery Terminal shortcut");
-        Sleep(6000);
+        wsm::sleep_ms(6000);
         if (!terminal_visible()) {
             q.send_mouse_click(static_cast<int>(122.0 / 872 * 32767), static_cast<int>(7.0 / 492 * 32767));
-            Sleep(1200);
+            wsm::sleep_ms(1200);
             q.send_mouse_click(static_cast<int>(125.0 / 872 * 32767), static_cast<int>(48.0 / 492 * 32767));
-            Sleep(5000);
+            wsm::sleep_ms(5000);
         }
         if (terminal_visible()) {
             // A previous interrupted command may have left Bash at a continuation prompt.
             q.send_key_combo({"ctrl", "c"}, 100);
-            Sleep(3000);
+            wsm::sleep_ms(3000);
             if (guest_shell("true") && wait_verdict(this, dump, 30, nullptr) == Verdict::Green) return true;
         }
         log("Terminal not confirmed, retrying");
         q.send_key_qcode("esc");
-        Sleep(5000);
+        wsm::sleep_ms(5000);
     }
     return false;
 }
@@ -490,8 +663,13 @@ bool Provisioner::step_create_runtime() {
     std::string create_output;
     // The first macOS boot can speak Setup Assistant prompts before the account exists.
     // Keep only this VM silent during installation; enable its audio after offline setup.
+#ifdef _WIN32
     MEMORYSTATUSEX memory{}; memory.dwLength = sizeof(memory);
     const uint64_t host_mib = GlobalMemoryStatusEx(&memory) ? memory.ullTotalPhys / (1024 * 1024) : 16384;
+#else
+    uint64_t total_bytes = 0, commit_bytes = 0;
+    const uint64_t host_mib = host_memory(total_bytes, commit_bytes) ? total_bytes / (1024 * 1024) : 16384;
+#endif
     const uint64_t install_mib = host_mib >= 24 * 1024 ? 8192 : setup_memory_mib(host_mib);
     const std::string memory_arg = std::to_string(install_mib) + "M";
     // Use the discovered image explicitly: a newer Apple catalog must not turn a
@@ -499,8 +677,13 @@ bool Provisioner::step_create_runtime() {
     const std::string source = p.reuse_installer
         ? " --installer \"" + p.installer_path + "\""
         : " --macos tahoe --offline";
+#ifdef _WIN32
     SYSTEM_INFO si{}; GetSystemInfo(&si);
     const int setup_cpus = si.dwNumberOfProcessors >= 16 ? 8 : si.dwNumberOfProcessors >= 12 ? 6 : 4;
+#else
+    const long processors = ::sysconf(_SC_NPROCESSORS_ONLN);
+    const int setup_cpus = processors >= 16 ? 8 : processors >= 12 ? 6 : 4;
+#endif
     const int ssh_port = pick_free_ssh_port(kDefaultSshPort);
     int rc = reims("create wsm-default" + source + " --memory " + memory_arg + " --cpus " + std::to_string(setup_cpus) +
                    " --ssh-port " + std::to_string(ssh_port > 0 ? ssh_port : kDefaultSshPort) + " --network false --audio false", &create_output);
@@ -545,12 +728,12 @@ bool Provisioner::step_boot_recovery(bool* setup_detected) {
     for (int t = 0; t < 600 * slow_; t += 5) {
         if (recover_paused_setup_vm()) {
             if (snapshot().state == ProvState::Failed) return false;
-            Sleep(5000); continue;
+            wsm::sleep_ms(5000); continue;
         }
         if (t > 0 && t % 15 == 0 && ssh_ok(5000, false)) break;
         double lit = screen_fraction_nonblack();
-        if (lit > 0.02) { Sleep(15000); break; }
-        Sleep(5000);
+        if (lit > 0.02) { wsm::sleep_ms(15000); break; }
+        wsm::sleep_ms(5000);
         if (t >= 600 * slow_ - 5) { fail("The macOS installer didn't finish starting within " + std::to_string(10 * slow_) + " minutes."); return false; }
     }
     // If macOS is already installed on the disk, booting without Cmd+R lands on Setup Assistant
@@ -569,7 +752,7 @@ bool Provisioner::step_boot_recovery(bool* setup_detected) {
         if (screen_dump(frame, fw, fh)) {
             const auto first = recognize_setup_assistant(frame.data(), fw, fh);
             if (first.step != SetupAssistantStep::Unknown) {
-                Sleep(2000);
+                wsm::sleep_ms(2000);
                 std::vector<uint8_t> confirm; int cw = 0, ch = 0;
                 if (screen_dump(confirm, cw, ch) &&
                     recognize_setup_assistant(confirm.data(), cw, ch).step == first.step) {
@@ -692,7 +875,7 @@ bool Provisioner::step_wait_first_boot() {
     for (int t = 0; t < 4 * 3600 * slow_;) {
         if (!first_poll) {
             const int interval = t < 180 ? 5 : 10;
-            Sleep(interval * 1000);
+            wsm::sleep_ms(interval * 1000);
         }
         first_poll = false;
         t = static_cast<int>(std::chrono::duration_cast<std::chrono::seconds>(std::chrono::steady_clock::now() - began).count());
@@ -764,7 +947,7 @@ bool Provisioner::step_wait_first_boot() {
             }
         }
         if (captured && setup_screen.step != SetupAssistantStep::Unknown) {
-            Sleep(2000);
+            wsm::sleep_ms(2000);
             std::vector<uint8_t> confirmation; int cw = 0, ch = 0;
             if (screen_dump(confirmation, cw, ch) &&
                 recognize_setup_assistant(confirmation.data(), cw, ch).step == setup_screen.step) {
@@ -834,6 +1017,7 @@ bool Provisioner::step_wait_first_boot() {
 
 namespace {
 
+#ifdef _WIN32
 int run_quiet(const std::string& cmdline, DWORD timeout_ms) {
     STARTUPINFOA si{}; si.cb = sizeof(si);
     si.dwFlags = STARTF_USESHOWWINDOW; si.wShowWindow = SW_HIDE;
@@ -880,6 +1064,20 @@ int run_quiet_capture(const std::string& cmdline, DWORD timeout_ms, std::string&
     while (!out.empty() && (out.back() == '\r' || out.back() == '\n' || out.back() == ' ')) out.pop_back();
     return static_cast<int>(code);
 }
+#else
+// The same command lines, run directly (no shell). -1 when it couldn't start or timed out.
+int run_quiet(const std::string& cmdline, uint32_t timeout_ms) {
+    return wsm::core::run_process(quiet_args(cmdline), nullptr, static_cast<int>(timeout_ms));
+}
+
+int run_quiet_capture(const std::string& cmdline, uint32_t timeout_ms, std::string& out) {
+    out.clear();
+    const int code = wsm::core::run_process(quiet_args(cmdline), &out, static_cast<int>(timeout_ms));
+    if (out.size() > 512) out.resize(512);   // a one-line summary, as on Windows
+    while (!out.empty() && (out.back() == '\r' || out.back() == '\n' || out.back() == ' ')) out.pop_back();
+    return code;
+}
+#endif
 
 std::string read_all(const std::string& path) {
     std::ifstream f(path, std::ios::binary);
@@ -904,10 +1102,17 @@ bool Provisioner::make_payload(std::string& dir, std::string& err) {
     const std::string key = guest + wsm::host_path("\\id_ed25519"), pwfile = guest + wsm::host_path("\\password");
     std::error_code ec;
     fs::create_directories(guest, ec);
+#ifndef _WIN32
+    ::chmod(guest.c_str(), 0700);   // key and password: nobody else may list or read them
+#endif
     // The runtime's SSH key: made once, on this PC, never shipped.
     if (!fs::exists(key, ec)) {
         int rc = run_quiet(ssh_tool_command("ssh-keygen") + " -q -t ed25519 -N \"\" -C wsm-runtime -f \"" + key + "\"", 60000);
+#ifdef _WIN32
         if (rc != 0 || !fs::exists(key + ".pub", ec)) { err = "Windows' OpenSSH client (ssh-keygen) isn't available."; return false; }
+#else
+        if (rc != 0 || !fs::exists(key + ".pub", ec)) { err = "OpenSSH's ssh-keygen couldn't make LSM's runtime key."; return false; }
+#endif
     }
     // OpenSSH refuses a private key other accounts can read.
     if (ssh_private_key_path(root_).empty()) { err = "WSM couldn't protect its private SSH key."; return false; }
@@ -916,20 +1121,35 @@ bool Provisioner::make_payload(std::string& dir, std::string& err) {
     while (!pw.empty() && (pw.back() == '\n' || pw.back() == '\r' || pw.back() == ' ')) pw.pop_back();
     if (pw.empty()) {
         static const char cs[] = "ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnpqrstuvwxyz23456789";
+#ifdef _WIN32
         std::random_device rd;   // MSVC: rand_s, a CSPRNG
+#else
+        SystemRandom rd;
+#endif
         for (int i = 0; i < 20; ++i) pw.push_back(cs[rd() % (sizeof(cs) - 1)]);
+#ifdef _WIN32
         std::ofstream(pwfile, std::ios::binary | std::ios::trunc) << pw;
+#else
+        if (!write_private_file(pwfile, pw)) { err = "LSM couldn't save the runtime password. Check that the LSM folder is writable."; return false; }
+#endif
     }
     dir = root_ + wsm::host_path("\\cache\\tmp\\wsm-payload");
     fs::remove_all(dir, ec);
     fs::create_directories(dir, ec);
+#ifndef _WIN32
+    ::chmod(dir.c_str(), 0700);   // holds the password in clear text until setup removes it
+#endif
     std::ofstream(dir + wsm::host_path("\\authorized_keys"), std::ios::binary) << read_all(key + ".pub");
     std::ofstream(dir + wsm::host_path("\\password"), std::ios::binary) << pw;
     std::string kc = kcpassword(pw);
     std::ofstream(dir + wsm::host_path("\\kcpassword"), std::ios::binary).write(kc.data(), static_cast<std::streamsize>(kc.size()));
     fs::copy_file(root_ + wsm::host_path("\\src\\wsm-guest\\provision\\wsm-offline-setup.sh"), dir + wsm::host_path("\\wsm-offline-setup.sh"),
                   fs::copy_options::overwrite_existing, ec);
+#ifdef _WIN32
     if (ec) { err = "WSM's setup files are missing. Reinstall WSM."; return false; }
+#else
+    if (ec) { err = "LSM's setup files are missing. Run LSM's installer (scripts/install.sh) again."; return false; }
+#endif
     return true;
 }
 
@@ -945,13 +1165,13 @@ Provisioner::SetupLock::~SetupLock() { std::error_code ec; fs::remove(path_, ec)
 // moment after the stop), then start; a start that fails is retried.
 bool Provisioner::restart_vm() {
     reims("stop " + vm_ + " --force");
-    for (int i = 0; i < 30 && vm_running(); ++i) Sleep(1000);
-    Sleep(3000);
+    for (int i = 0; i < 30 && vm_running(); ++i) wsm::sleep_ms(1000);
+    wsm::sleep_ms(3000);
     for (int t = 0; t < 4; ++t) {
         if (reims("start " + vm_) == 0) return true;
         log("start failed, retrying");
         reims("stop " + vm_ + " --force");
-        Sleep(5000);
+        wsm::sleep_ms(5000);
     }
     return false;
 }
@@ -970,13 +1190,13 @@ bool Provisioner::boot_into_recovery() {
     for (int attempt = 0; attempt < 4; ++attempt) {   // the Cmd+R tap misses about half the time
         if (!restart_vm()) return false;
         // QEMU's socket is up within a second; tap Cmd+R through OpenCore's start (25 s).
-        for (int i = 0; i < 50; ++i) { std::string r; if (q.execute("{\"execute\":\"query-status\"}", r, 500)) break; Sleep(200); }
+        for (int i = 0; i < 50; ++i) { std::string r; if (q.execute("{\"execute\":\"query-status\"}", r, 500)) break; wsm::sleep_ms(200); }
         auto t0 = std::chrono::steady_clock::now();
         while (std::chrono::steady_clock::now() - t0 < std::chrono::seconds(25)) {
             key_events(true, {"meta_l", "r"});
-            Sleep(40);
+            wsm::sleep_ms(40);
             key_events(false, {"r"});
-            Sleep(40);
+            wsm::sleep_ms(40);
         }
         key_events(false, {"meta_l"});
         // Recovery takes ~60-100 s. Wait until the screen is lit and has stopped changing (the
@@ -1006,7 +1226,7 @@ bool Provisioner::boot_into_recovery() {
         int settled = 0;
         bool opened = false;
         for (int t = 0; t < 300 * slow_ && !opened; t += 5) {
-            Sleep(5000);
+            wsm::sleep_ms(5000);
             uint64_t sig = 0;
             bool got = signature(sig);
             log("recovery wait " + std::to_string(t) + " s: " + (!got ? "no screen" : sig == 0 ? "not a UI yet" : "UI") +
@@ -1018,9 +1238,9 @@ bool Provisioner::boot_into_recovery() {
             for (int tries = 0; tries < 3 && !opened; ++tries) {
                 uint64_t before = sig, after = 0;
                 q.send_key_qcode("esc");
-                Sleep(800);
+                wsm::sleep_ms(800);
                 if (!q.send_key_combo({"shift", "meta_l", "t"}, 100)) log("couldn't send Recovery Terminal shortcut");
-                Sleep(6000);
+                wsm::sleep_ms(6000);
                 signature(after);
                 bool term = terminal_visible();
                 log(std::string("terminal shortcut: screen ") + (after != before ? "changed" : "unchanged") + ", terminal " + (term ? "seen" : "not seen"));
@@ -1029,7 +1249,7 @@ bool Provisioner::boot_into_recovery() {
             if (!opened) { settled = 0; prev = 0; }
         }
         if (opened) {
-            Sleep(3000);   // let Terminal finish opening before typing
+            wsm::sleep_ms(3000);   // let Terminal finish opening before typing
             // Only Recovery has the payload stick next to a writable Data volume; normal macOS
             // has no root Terminal here at all, so this can't succeed by accident.
             guest_shell("ls /Volumes/*/wsm-offline-setup.sh >/dev/null");
@@ -1112,7 +1332,7 @@ bool Provisioner::click_blue_button(int* clicked_step) {
     if (!screen_dump(px, w, h)) return false;
     const auto first = recognize_setup_assistant(px.data(), w, h);
     if (!setup_action_clickable(first.step)) return false;
-    Sleep(500);
+    wsm::sleep_ms(500);
     if (!screen_dump(px, w, h)) return false;
     const auto second = recognize_setup_assistant(px.data(), w, h);
     if (second.step != first.step || std::abs(second.x - first.x) > 128 || std::abs(second.y - first.y) > 128) return false;
@@ -1168,12 +1388,12 @@ bool Provisioner::step_first_boot_setup() {
         // (stop) and exit cleanly (quit). Killing QEMU loses the qcow2 index entries it still
         // holds in memory, and with them everything the script wrote.
         guest_shell("sync; sync");
-        Sleep(10000);
+        wsm::sleep_ms(10000);
         wsm::core::QmpUnixClient q(vm_dir_ + wsm::host_path("\\qmp.sock"));
         std::string r;
         q.execute("{\"execute\":\"stop\"}", r, 30000);
         q.execute("{\"execute\":\"quit\"}", r, 30000);
-        for (int i = 0; i < 60 && vm_running(); ++i) Sleep(1000);
+        for (int i = 0; i < 60 && vm_running(); ++i) wsm::sleep_ms(1000);
     }
     reims("stop " + vm_ + " --force");   // only if it's somehow still there
     // Enable the fast runtime QEMU options immediately before 96% first boot (VNC frame push,
@@ -1261,7 +1481,7 @@ bool Provisioner::wait_for_first_sign_in() {
         const auto elapsed = std::chrono::duration_cast<std::chrono::seconds>(std::chrono::steady_clock::now() - start).count();
         if (elapsed >= 20 * 60 * slow_) break;
         if (!vm_running()) {
-            Sleep(3000);
+            wsm::sleep_ms(3000);
             if (!vm_running()) {
                 if (++stopped_restarts > 6) {
                     fail("The macOS runtime repeatedly stopped during first sign-in. Save a diagnostic report.");
@@ -1271,7 +1491,7 @@ bool Provisioner::wait_for_first_sign_in() {
                 reims("start " + vm_);
                 welcome_since = -1;
                 ssh_stalled_since = -1;
-                Sleep(5000);
+                wsm::sleep_ms(5000);
                 continue;
             }
         }
@@ -1279,7 +1499,7 @@ bool Provisioner::wait_for_first_sign_in() {
             if (snapshot().state == ProvState::Failed) return false;
             welcome_since = -1;
             ssh_stalled_since = -1;
-            Sleep(5000); continue;
+            wsm::sleep_ms(5000); continue;
         }
         if (ssh_ok(8000)) { log("first-boot setup: runtime reachable after " + std::to_string(elapsed) + " s"); return true; }
         {
@@ -1414,11 +1634,11 @@ bool Provisioner::wait_for_first_sign_in() {
                     : "SSH reachable for 180 s without desktop progress; requesting one graceful macOS restart");
                 const bool accepted = request_guest_restart();
                 log(accepted ? "graceful first-sign-in restart accepted" : "first-sign-in restart request ended; waiting to verify the desktop");
-                Sleep(10000);
+                wsm::sleep_ms(10000);
                 continue;
             }
         }
-        Sleep(5000);
+        wsm::sleep_ms(5000);
     }
     save_signin_screen();
     fail("macOS started, but WSM couldn't sign in to it.");
@@ -1460,8 +1680,13 @@ bool Provisioner::step_finish() {
     {
         // Install-time memory boost (see step_create_runtime) back to the everyday size; a size
         // the user chose in Settings is never below 4 GB and is kept only if they set it later.
+#ifdef _WIN32
         MEMORYSTATUSEX memory{}; memory.dwLength = sizeof(memory);
         const uint64_t host_mib = GlobalMemoryStatusEx(&memory) ? memory.ullTotalPhys / (1024 * 1024) : 16384;
+#else
+        uint64_t total_bytes = 0, commit_bytes = 0;
+        const uint64_t host_mib = host_memory(total_bytes, commit_bytes) ? total_bytes / (1024 * 1024) : 16384;
+#endif
         if (host_mib >= 24 * 1024 && read_all(vm_dir_ + wsm::host_path("\\vm.toml")).find("memory_mib = 8192") != std::string::npos)
             reims("set wsm-default --memory " + std::to_string(setup_memory_mib(host_mib)) + "M");
     }
@@ -1479,8 +1704,14 @@ bool Provisioner::begin(bool license_accepted, std::string& err) {
     if (!license_accepted) { err = "Apple's license must be accepted before macOS can be installed."; return false; }
     if (running_.exchange(true)) { err = "Setup is already running."; return false; }
     fs::create_directories(root_ + wsm::host_path("\\runtime\\config"));
+#ifdef _WIN32
     SYSTEMTIME st; GetLocalTime(&st);
     char ts[40]; snprintf(ts, sizeof(ts), "%04d-%02d-%02dT%02d:%02d:%02d", st.wYear, st.wMonth, st.wDay, st.wHour, st.wMinute, st.wSecond);
+#else
+    const std::time_t now = std::time(nullptr);
+    std::tm st{}; localtime_r(&now, &st);
+    char ts[40]; std::strftime(ts, sizeof(ts), "%Y-%m-%dT%H:%M:%S", &st);
+#endif
     std::ofstream(root_ + wsm::host_path("\\runtime\\config\\license-acceptance.json"))
         << "{\"license\":\"Apple macOS Software License Agreement\",\"accepted\":true,\"accepted_at\":\"" << ts
         << "\",\"accepted_via\":\"Install in WSM setup, with the license notice and link shown above it\"}\n";
@@ -1494,7 +1725,15 @@ void Provisioner::run() {
     setup_crash_restarts_ = 0;
     set(ProvState::Preparing, 1, "Checking this PC");
     if (!ssh_tools_available()) { fail(ssh_tools_missing_message()); return; }
+#ifdef _WIN32
     if (!fs::exists(reims_ctl_)) { fail("WSM's runtime components are missing. Reinstall WSM."); return; }
+#else
+    if (!fs::exists(reims_ctl_)) {
+        fail("LSM's runtime components are missing (reims-ctl was not found at " + reims_ctl_ +
+             "). Run LSM's installer (scripts/install.sh), which installs reims-ctl, then try again.");
+        return;
+    }
+#endif
     slow_ = wsm::core::runtime_emulated() ? 4 : 1;
     if (slow_ > 1)
         log(std::string("runtime emulated by QEMU's TCG (") + (wsm::core::host_is_arm64() ? "arm64 PC" : "REIMS_ACCEL=tcg") +
@@ -1518,6 +1757,7 @@ void Provisioner::run() {
             return;
         }
     }
+#ifdef _WIN32
     MEMORYSTATUSEX memory{}; memory.dwLength = sizeof(memory);
     if (!vm_running() && GlobalMemoryStatusEx(&memory)) {
         const auto required = setup_memory_mib(memory.ullTotalPhys / (1024 * 1024), read_all(vm_dir_ + wsm::host_path("\\vm.toml")));
@@ -1527,6 +1767,17 @@ void Provisioner::run() {
             return;
         }
     }
+#else
+    uint64_t total_bytes = 0, commit_bytes = 0;
+    if (!vm_running() && host_memory(total_bytes, commit_bytes)) {
+        const auto required = setup_memory_mib(total_bytes / (1024 * 1024), read_all(vm_dir_ + wsm::host_path("\\vm.toml")));
+        if (!setup_commit_available(commit_bytes, required)) {
+            fail("Linux does not have enough available memory to start macOS (" +
+                 std::to_string(required) + " MiB needed, plus overhead). Close other apps or add swap space, then try again. Downloaded installer files are kept.");
+            return;
+        }
+    }
+#endif
     if (!fs::exists(root_ + wsm::host_path("\\runtime\\config\\runtime-ready.json"))) {
         // What is still to be written: the rest of the download, and the disk's growth to its
         // install-time peak. A resumed setup needs only what is left.

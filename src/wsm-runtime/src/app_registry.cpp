@@ -2,7 +2,11 @@
 #include "wsm/paths.hpp"
 #include "wsm/app_registry.hpp"
 
+#ifdef _WIN32
 #include <windows.h>
+#else
+#include "wsm/posix_process.hpp"
+#endif
 
 #include <algorithm>
 #include <cstring>
@@ -272,6 +276,7 @@ bool AppRegistry::register_app(const std::string& raw_path, AppBundleInfo& out, 
     auto run_7z = [](const std::string& archive, const fs::path& out_dir) -> int {
         std::error_code ec;
         fs::create_directories(out_dir, ec);
+#ifdef _WIN32
         // Use CreateProcessA directly (never std::system / cmd.exe quote mangling!)
         std::string cmd = wsm::host_path("\"C:\\Program Files\\7-Zip\\7z.exe\" x -y -o\"") + out_dir.string() + "\" \"" + archive + "\"";
         STARTUPINFOA si{};
@@ -287,6 +292,15 @@ bool AppRegistry::register_app(const std::string& raw_path, AppBundleInfo& out, 
         CloseHandle(pi.hThread);
         CloseHandle(pi.hProcess);
         return static_cast<int>(exit_code);
+#else
+        // 7-Zip from the distribution (p7zip's 7z, or 7-Zip's own 7zz), run directly: no shell.
+        std::string seven = wsm::core::find_executable_in_path("7z");
+        if (seven.empty()) seven = wsm::core::find_executable_in_path("7zz");
+        if (seven.empty()) return 99;
+        std::string output;   // its listing of every file, not wanted anywhere
+        const int code = wsm::core::run_process({seven, "x", "-y", "-o" + out_dir.string(), "--", archive}, &output, 120000);
+        return code < 0 ? 2 : code;   // could not run or timed out: a fatal error, as 7-Zip's own 2
+#endif
     };
 
     // Finds a genuine top-level .app bundle (valid Info.plist + MacOS executable, ignoring nested Frameworks/*.app helpers and __MACOSX)
@@ -360,7 +374,12 @@ bool AppRegistry::register_app(const std::string& raw_path, AppBundleInfo& out, 
             // even though all regular files and Info.plist/Mach-O binaries extracted cleanly.
             int rc = run_7z(path, extract_dir);
             if (rc == 99) {
+#ifdef _WIN32
                 err = "7-Zip executable not found at C:\\Program Files\\7-Zip\\7z.exe";
+#else
+                err = "7-Zip (7z or 7zz) was not found in PATH. Install your distribution's 7-Zip package "
+                      "(7zip on Arch and Fedora, 7zip or p7zip-full on Debian and Ubuntu), then try again.";
+#endif
                 return false;
             }
             if (rc >= 2 && fs::is_empty(extract_dir, ec)) {
@@ -396,7 +415,11 @@ bool AppRegistry::register_app(const std::string& raw_path, AppBundleInfo& out, 
             }
 
             if (!found_app) {
+#ifdef _WIN32
                 err = "No valid macOS .app bundle found inside extracted package (staged original in W:\\Applications for native macOS installation).";
+#else
+                err = "No valid macOS .app bundle found inside extracted package (staged original in the shared Applications folder for native macOS installation).";
+#endif
                 return false;
             }
         }

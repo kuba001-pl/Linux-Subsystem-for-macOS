@@ -1,13 +1,21 @@
 #include "wsm/guest_bridge.hpp"
+#include "wsm/host_os.hpp"
 
+#ifdef _WIN32
 #include <winsock2.h>
 #include <ws2tcpip.h>
 #include <windows.h>
+#else
+#include "wsm/socket_compat.hpp"
+#include <fcntl.h>
+#endif
 
 #include <cstring>
 #include <vector>
 
+#ifdef _WIN32
 #pragma comment(lib, "ws2_32.lib")
+#endif
 
 namespace wsm::runtime {
 
@@ -27,7 +35,12 @@ bool recv_exact(SOCKET s, void* buf, size_t len) {
 bool send_exact(SOCKET s, const void* buf, size_t len) {
     const auto* p = static_cast<const uint8_t*>(buf);
     while (len > 0) {
+#ifdef _WIN32
         int n = send(s, reinterpret_cast<const char*>(p), static_cast<int>(len), 0);
+#else
+        // A guest that went away is an error here, not a SIGPIPE that ends the daemon.
+        int n = static_cast<int>(send(s, p, len, MSG_NOSIGNAL));
+#endif
         if (n <= 0) return false;
         p += n;
         len -= static_cast<size_t>(n);
@@ -58,6 +71,9 @@ void GuestBridge::stop() {
     {
         std::lock_guard<std::mutex> lock(send_mutex_);
         if (sock_ != INVALID_SOCKET) {
+#ifndef _WIN32
+            shutdown(sock_, SHUT_RDWR);   // close() alone doesn't wake io_loop's blocked recv() here
+#endif
             closesocket(static_cast<SOCKET>(sock_));
             sock_ = INVALID_SOCKET;
         }
@@ -92,9 +108,12 @@ void GuestBridge::io_loop() {
     while (running_.load()) {
         SOCKET s = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
         if (s == INVALID_SOCKET) {
-            Sleep(500);
+            wsm::sleep_ms(500);
             continue;
         }
+#ifndef _WIN32
+        fcntl(s, F_SETFD, FD_CLOEXEC);   // never inherited by the helper programs the daemon starts
+#endif
 
         sockaddr_in addr{};
         addr.sin_family = AF_INET;
@@ -103,7 +122,7 @@ void GuestBridge::io_loop() {
 
         if (connect(s, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) != 0) {
             closesocket(s);
-            Sleep(500);
+            wsm::sleep_ms(500);
             continue;
         }
 

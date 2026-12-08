@@ -7,8 +7,14 @@
 #include "wsm/vm_health.hpp"
 #include "wsm/ssh_port.hpp"
 
+#ifdef _WIN32
 #include <windows.h>
 #include <psapi.h>
+#else
+#include "wsm/paths.hpp"
+#include "wsm/posix_process.hpp"
+#include <unistd.h>
+#endif
 
 #include <chrono>
 #include <cstdlib>
@@ -39,6 +45,7 @@ RuntimeHost::RuntimeHost(std::string root, std::string vm) : root_(std::move(roo
 }
 
 int RuntimeHost::reims(const std::string& args, std::string* out) const {
+#ifdef _WIN32
     SetEnvironmentVariableA("XDG_DATA_HOME", (root_ + wsm::host_path("\\runtime")).c_str());
     SetEnvironmentVariableA("XDG_CACHE_HOME", (root_ + wsm::host_path("\\cache")).c_str());
     std::string cmd = "\"" + reims_ctl_ + "\" " + args;
@@ -64,6 +71,17 @@ int RuntimeHost::reims(const std::string& args, std::string* out) const {
     WaitForSingleObject(pi.hProcess, INFINITE);
     DWORD code = 1; GetExitCodeProcess(pi.hProcess, &code);
     CloseHandle(pi.hProcess); CloseHandle(pi.hThread);
+#else
+    // The same program and arguments, run directly (no shell); reims-ctl's data and cache
+    // folders go in its own environment rather than this process's.
+    if (::access(reims_ctl_.c_str(), X_OK) != 0) return -1;
+    wsm::core::SpawnOptions options;
+    options.cwd = root_;
+    options.env = {{"XDG_DATA_HOME", root_ + wsm::host_path("\\runtime")}, {"XDG_CACHE_HOME", root_ + wsm::host_path("\\cache")}};
+    std::string acc;
+    const int code = wsm::core::run_process(wsm::core::split_command_line("\"" + reims_ctl_ + "\" " + args), &acc, -1, options);
+    if (code < 0) return -1;
+#endif
     std::ofstream(root_ + wsm::host_path("\\logs\\runtime.log"), std::ios::app) << "reims-ctl " << args << " -> " << code << "\n" << acc << "\n";
     if (out) *out = acc;
     return static_cast<int>(code);
@@ -92,12 +110,19 @@ RtStatus RuntimeHost::status() const {
     else if (r.find("\"paused\"") != std::string::npos) s.state = RtState::Paused;
     else if (r.find("shutdown") != std::string::npos) s.state = RtState::Stopping;
     else s.state = RtState::Starting;
+#ifdef _WIN32
     HANDLE h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, s.pid);
     if (h) {
         PROCESS_MEMORY_COUNTERS pmc{}; pmc.cb = sizeof(pmc);
         if (GetProcessMemoryInfo(h, &pmc, sizeof(pmc))) s.working_set_mb = pmc.WorkingSetSize >> 20;
         CloseHandle(h);
     }
+#else
+    // The working set's counterpart: QEMU's resident memory (VmRSS, in kB).
+    std::ifstream proc_status("/proc/" + std::to_string(s.pid) + "/status");
+    for (std::string line; std::getline(proc_status, line);)
+        if (line.rfind("VmRSS:", 0) == 0) { s.working_set_mb = std::strtoull(line.c_str() + 6, nullptr, 10) >> 10; break; }
+#endif
     return s;
 }
 
@@ -129,7 +154,7 @@ bool RuntimeHost::ensure_running(std::string& err, uint64_t* took_ms) {
     if (st.state == RtState::Running || st.state == RtState::Starting) return done();
     if (st.state == RtState::Paused) {
         if (!resume(err)) return false;
-        Sleep(250);
+        wsm::sleep_ms(250);
         if (status().state != RtState::Paused) return done();
         std::ifstream log_file(vm_dir_ + wsm::host_path("\\qemu.log"), std::ios::binary | std::ios::ate);
         std::string tail;
@@ -157,8 +182,12 @@ bool RuntimeHost::ensure_running(std::string& err, uint64_t* took_ms) {
             err = "The runtime process identity couldn't be verified. Save a diagnostic report."; return false;
         }
         std::error_code ec;
-        fs::rename(vm_dir_ + wsm::host_path("\\qemu.pid"), vm_dir_ + wsm::host_path("\\qemu.pid.stale-") + std::to_string(GetTickCount64()), ec);
+        fs::rename(vm_dir_ + wsm::host_path("\\qemu.pid"), vm_dir_ + wsm::host_path("\\qemu.pid.stale-") + std::to_string(wsm::tick_ms()), ec);
+#ifdef _WIN32
         if (ec) { err = "WSM couldn't preserve the stale runtime process record."; return false; }
+#else
+        if (ec) { err = "LSM couldn't preserve the stale runtime process record."; return false; }
+#endif
     }
     apply_profile();
     ensure_free_ssh_port();
@@ -187,7 +216,11 @@ bool RuntimeHost::set_resources(int cpus, uint64_t memory_mib, std::string& err)
     if (fs::exists(root_ + wsm::host_path("\\runtime\\config\\setup-running"))) { err = "macOS is still being set up."; return false; }
     std::lock_guard<std::mutex> l(mu_);
     if (reims("set " + vm_ + " --cpus " + std::to_string(cpus) + " --memory " + std::to_string(memory_mib) + "M") != 0) {
+#ifdef _WIN32
         err = "WSM couldn't save the runtime's resources."; return false;
+#else
+        err = "LSM couldn't save the runtime's resources."; return false;
+#endif
     }
     return true;
 }
@@ -282,6 +315,7 @@ bool RuntimeHost::compact(std::string& err, uint64_t* before_bytes, uint64_t* af
     auto space = fs::space(vm_dir_, ec);
     if (!ec && space.available < before / 2) { err = "Not enough free space to compact the runtime."; return false; }
     fs::remove(tmp, ec);
+#ifdef _WIN32
     auto run = [](const std::string& cmdline, DWORD timeout_ms) {
         STARTUPINFOA si{}; si.cb = sizeof(si);
         si.dwFlags = STARTF_USESHOWWINDOW; si.wShowWindow = SW_HIDE;
@@ -296,6 +330,15 @@ bool RuntimeHost::compact(std::string& err, uint64_t* before_bytes, uint64_t* af
         CloseHandle(pi.hThread); CloseHandle(pi.hProcess);
         return static_cast<int>(code);
     };
+#else
+    // BELOW_NORMAL_PRIORITY_CLASS's counterpart: run under `nice -n 10` when nice is there.
+    auto run = [](const std::string& cmdline, int timeout_ms) {
+        std::vector<std::string> args = wsm::core::split_command_line(cmdline);
+        if (const std::string nice = wsm::core::find_executable_in_path("nice"); !nice.empty())
+            args.insert(args.begin(), {nice, "-n", "10"});
+        return wsm::core::run_process(args, nullptr, timeout_ms);
+    };
+#endif
     // Flattens any backing chain, skips unused and zero clusters, compresses the rest (zstd).
     int rc = run("\"" + bin + "\" convert -c -m 8 -W -O qcow2 -o compression_type=zstd \"" + disk + "\" \"" + tmp + "\"",
                  3 * 60 * 60 * 1000);

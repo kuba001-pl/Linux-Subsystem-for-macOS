@@ -49,7 +49,11 @@ private:
     std::atomic<uint32_t> seq_{1};
 
     std::mutex send_mutex_;
+#ifdef _WIN32
     uintptr_t sock_ = static_cast<uintptr_t>(~0ULL);
+#else
+    int sock_ = -1;   // SOCKET: a file descriptor, INVALID_SOCKET when closed
+#endif
     std::thread thread_;
 };
 
