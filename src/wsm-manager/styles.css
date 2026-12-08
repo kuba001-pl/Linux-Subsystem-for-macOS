@@ -84,6 +84,9 @@ body {
   user-select: none;
   overflow: hidden;
 }
+/* Linux has no Mica behind the window: the page brings its own dark base (LsmManager paints the
+   same colour before the page loads). */
+html.host-linux { background: #10121a; }
 button, a, input { font: inherit; color: inherit; }
 button { cursor: default; }
 svg { width: 16px; height: 16px; fill: none; stroke: currentColor; stroke-width: 1.6; stroke-linecap: round; stroke-linejoin: round; }

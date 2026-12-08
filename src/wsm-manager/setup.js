@@ -3,6 +3,7 @@
 // Apple's license, stated right above the button) and watches progress.
 // Every technical step (download, disks, installer, macOS first boot) happens out of sight.
 const API = location.origin;
+hostText();
 const pane = document.getElementById("pane");
 const steps = ["welcome", "runtime", "review", "install"];
 const S = { step: "welcome", runtime: "full", accepted: false, env: null, timer: null, shown: 0 };
@@ -65,11 +66,13 @@ const VIEWS = {
         <span class="orbit two"><i></i></span>
         <img src="/ui/wsm.png" alt="" />
       </div>
-      <h2>Mac apps, at home on Windows</h2>
-      <p class="lede">WSM quietly adds a macOS runtime to this PC. Install a Mac app once and it opens like any Windows app.</p>
+      <h2>Mac apps, at home on ${HOST.os}</h2>
+      <p class="lede">${HOST.brand} quietly adds a macOS runtime to this PC. Install a Mac app once and it opens like any ${HOST.os} app.</p>
       <div class="features">
         <div class="feature"><div class="fi">${ICON.window}</div><b>Its own window</b><span>Each app on your desktop, never a Mac screen.</span></div>
-        <div class="feature"><div class="fi">${ICON.start}</div><b>Start and taskbar</b><span>Desktop icons, Start entries, pin to the taskbar.</span></div>
+        ${ON_LINUX
+          ? `<div class="feature"><div class="fi">${ICON.start}</div><b>App menu and dock</b><span>Each app in your app menu, ready to pin.</span></div>`
+          : `<div class="feature"><div class="fi">${ICON.start}</div><b>Start and taskbar</b><span>Desktop icons, Start entries, pin to the taskbar.</span></div>`}
         <div class="feature"><div class="fi">${ICON.moon}</div><b>Rests when idle</b><span>Sleeps when you're done, wakes in seconds.</span></div>
       </div>`;
     foot(["Get started", () => go("runtime"), true]);
@@ -114,7 +117,7 @@ const VIEWS = {
       <p class="lede">Takes about ${e.minutes || 45} minutes. Keep using your PC meanwhile; keep it plugged in and awake.</p>
       <p class="fine">By selecting Install you agree to Apple's
         <a href="https://www.apple.com/legal/sla/" target="_blank" rel="noopener">macOS Software License Agreement</a>.
-        WSM downloads macOS directly from Apple and never redistributes it.</p>`;
+        ${HOST.brand} downloads macOS directly from Apple and never redistributes it.</p>`;
     document.getElementById("storage-path").textContent = `Runtime storage: ${e.storage_path || e.drive || "Default location"}`;
     if (e.drive_kind === "hdd" || e.drive_kind === "usb") {
       // macOS installs and runs from many small reads and writes: on a hard disk or USB drive
@@ -141,12 +144,14 @@ const VIEWS = {
     };
     if (e.emulated) {
       const note = document.createElement("div"); note.className = "warn";
-      note.textContent = "This PC has an ARM processor. Windows can't run Intel macOS directly on it, so WSM emulates the processor: setup takes several hours and apps run several times slower than on an Intel or AMD PC.";
+      note.textContent = `This PC has an ARM processor. ${HOST.os} can't run Intel macOS directly on it, so ${HOST.brand} emulates the processor: setup takes several hours and apps run several times slower than on an Intel or AMD PC.`;
       pane.appendChild(note);
     }
     if (whpxUnavailable) {
       const warning = document.createElement("div"); warning.className = "err";
-      warning.textContent = e.whpx_problem || "Windows Hypervisor Platform is not available. Turn it on in Windows Features and restart Windows. If it still does not work, check virtualization in BIOS/UEFI and ensure the Windows hypervisor can start.";
+      warning.textContent = e.whpx_problem || (ON_LINUX
+        ? "KVM is not available. Turn on virtualization (Intel VT-x or AMD-V) in BIOS/UEFI, and make sure /dev/kvm exists and your account can use it (the kvm group)."
+        : "Windows Hypervisor Platform is not available. Turn it on in Windows Features and restart Windows. If it still does not work, check virtualization in BIOS/UEFI and ensure the Windows hypervisor can start.");
       pane.appendChild(warning);
     }
     if (lowSpace) {
@@ -189,8 +194,10 @@ const VIEWS = {
         <span class="burst">${bits}</span>
       </div>
       <h2>You're all set</h2>
-      <p class="lede">The macOS runtime is ready. Open any .dmg, .pkg or .zip, or drop it on WSM, and it installs with an icon on your Desktop.</p>`;
-    foot(["Open WSM", () => (location.href = "/"), true]);
+      <p class="lede">${ON_LINUX
+        ? "The macOS runtime is ready. Open any .dmg, .pkg or .zip, or drop it on LSM, and it installs into your app menu."
+        : "The macOS runtime is ready. Open any .dmg, .pkg or .zip, or drop it on WSM, and it installs with an icon on your Desktop."}</p>`;
+    foot([`Open ${HOST.brand}`, () => (location.href = "/"), true]);
   },
 };
 

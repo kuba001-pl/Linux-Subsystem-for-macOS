@@ -2,6 +2,7 @@
 // WSM library. Talks to wsmd on 127.0.0.1:17421. Never shows virtualization vocabulary to the user.
 const API = location.origin.startsWith("http") ? location.origin : "http://127.0.0.1:17421";
 const $ = (id) => document.getElementById(id);
+hostText();
 const reduceMotion = matchMedia("(prefers-reduced-motion: reduce)").matches;
 const SYSTEM_APPS = [
   { id: "com.apple.finder", name: "Finder", path: "/System/Library/CoreServices/Finder.app" },
@@ -287,7 +288,7 @@ async function openApp(app) {
     const r = await api("/api/apps/launch", { method: "POST", body: app.id });
     if (r.ok === false) toast(r.error || `${app.name} couldn't open.`, "bad");
     else if (r.hint) toast(r.hint);
-  } catch { toast("WSM's background service isn't responding. Close and reopen WSM.", "bad"); }
+  } catch { toast(`${HOST.brand}'s background service isn't responding. Close and reopen ${HOST.brand}.`, "bad"); }
   // Keep bouncing until its window shows up (or give up after a while).
   const t0 = Date.now();
   let checked = false;
@@ -345,7 +346,7 @@ async function addBuiltin(b) {
   if (state.install && state.install.running) { toast("Another app is being added. One moment."); return; }
   let r;
   try { r = await api("/api/apps/add-builtin", { method: "POST", body: b.path }); }
-  catch { toast("WSM's background service isn't responding. Close and reopen WSM.", "bad"); return; }
+  catch { toast(`${HOST.brand}'s background service isn't responding. Close and reopen ${HOST.brand}.`, "bad"); return; }
   if (!r.ok) { toast(r.error || `Couldn't add ${b.name}.`, "bad"); return; }
   state.install = { running: true, job: r.job, percent: 5, stage: "Getting ready", file: b.path.split("/").pop() };
   renderApps();
@@ -356,7 +357,7 @@ async function installFile(path) {
   const name = path.split(/[\\/]/).pop();
   let r;
   try { r = await api("/api/apps/install", { method: "POST", body: path }); }
-  catch { toast("WSM's background service isn't responding. Close and reopen WSM.", "bad"); return; }
+  catch { toast(`${HOST.brand}'s background service isn't responding. Close and reopen ${HOST.brand}.`, "bad"); return; }
   if (!r.ok) { toast(r.error || `Couldn't install ${name}.`, "bad"); return; }
   state.install = { running: true, job: r.job, percent: 2, stage: "Getting ready", file: name };
   renderApps();
@@ -432,7 +433,7 @@ document.addEventListener("drop", (e) => {
   const files = e.dataTransfer?.files;
   if (files?.length && window.chrome?.webview?.postMessageWithAdditionalObjects)
     window.chrome.webview.postMessageWithAdditionalObjects("install", files);
-  else if (files?.length) toast("Drop files on the WSM window to install them.");
+  else if (files?.length) toast(`Drop files on the ${HOST.brand} window to install them.`);
 });
 
 // ---------- context menu ----------
@@ -558,9 +559,9 @@ async function refreshUpdate() {
   const b = $("update-action"), note = $("update-note");
   const auto = $("update-auto"); auto.setAttribute("aria-pressed", String(!!u.automatic)); auto.textContent = u.automatic ? "On" : "Off";
   b.disabled = !!(u.checking || u.installing);
-  if (u.installing) { note.textContent = `Installing WSM ${u.latest}… WSM closes and opens again.`; b.textContent = "Updating"; }
+  if (u.installing) { note.textContent = `Installing ${HOST.brand} ${u.latest}… ${HOST.brand} closes and opens again.`; b.textContent = "Updating"; }
   else if (u.checking) { note.textContent = "Checking for updates…"; b.textContent = "Checking"; }
-  else if (u.available) { note.textContent = `WSM ${u.latest} is available.` + (u.winget ? " It installs through winget." : ""); b.textContent = `Update to ${u.latest}`; }
+  else if (u.available) { note.textContent = `${HOST.brand} ${u.latest} is available.` + (u.winget ? " It installs through winget." : ""); b.textContent = `Update to ${u.latest}`; }
   else if (u.error) { note.textContent = u.error; b.textContent = "Check now"; }
   else if (u.checked_at) { note.textContent = `Up to date. Last checked ${new Date(u.checked_at * 1000).toLocaleString()}.`; b.textContent = "Check now"; }
   else { note.textContent = "Checks for updates once a day."; b.textContent = "Check now"; }
@@ -569,11 +570,11 @@ async function refreshUpdate() {
 }
 $("update-action").onclick = async () => {
   if (updateState?.available) {
-    if (!confirm(`Install WSM ${updateState.latest} now? macOS shuts down and WSM closes during the update. Save your work in Mac apps first.`)) return;
+    if (!confirm(`Install ${HOST.brand} ${updateState.latest} now? macOS shuts down and ${HOST.brand} closes during the update. Save your work in Mac apps first.`)) return;
     $("update-action").disabled = true;
     const r = await api("/api/update/install", { method: "POST" });
     if (!r.ok) toast(r.error || "The update couldn't be started.", "bad");
-    else toast("Installing the update. WSM opens again when it's done.");
+    else toast(`Installing the update. ${HOST.brand} opens again when it's done.`);
   } else {
     await api("/api/update/check", { method: "POST" });
   }
@@ -590,7 +591,8 @@ async function refreshUiScale() {
   let r;
   try { r = await api("/api/settings/ui-scale"); } catch { return; }
   $("ui-scale-select").value = r.setting;
-  $("ui-scale-note").textContent = "How big Mac apps and their text appear. Auto matches Windows' display scaling" +
+  $("ui-scale-note").textContent = (ON_LINUX ? "How big Mac apps and their text appear. Auto follows your desktop's scaling"
+                                             : "How big Mac apps and their text appear. Auto matches Windows' display scaling") +
     (r.setting === "auto" ? ` (${r.scale}% on this PC).` : ".");
 }
 $("ui-scale-select").onchange = async () => {
@@ -610,7 +612,7 @@ async function refreshIdleShutdown() {
   const b = $("idle-shutdown-toggle");
   b.setAttribute("aria-pressed", String(!!r.enabled)); b.textContent = r.enabled ? "On" : "Off";
   if (r.host_mib && r.host_mib <= 8 * 1024 && !r.enabled)
-    $("idle-shutdown-note").textContent = "Recommended on this PC: shut macOS down 10 minutes after the last Mac app closes, instead of pausing it. Gives its memory back to Windows; the next app takes longer to open.";
+    $("idle-shutdown-note").textContent = `Recommended on this PC: shut macOS down 10 minutes after the last Mac app closes, instead of pausing it. Gives its memory back to ${HOST.os}; the next app takes longer to open.`;
 }
 $("idle-shutdown-toggle").onclick = async () => {
   const b = $("idle-shutdown-toggle"); const on = b.getAttribute("aria-pressed") !== "true";
@@ -680,7 +682,7 @@ $("export-report").onclick = async () => {
 $("show-runtime-password").onclick = () => {
   const input = $("runtime-password");
   if (input.type === "text") { input.value = ""; input.type = "password"; $("show-runtime-password").textContent = "Show"; return; }
-  if (!window.chrome?.webview) { $("password-message").textContent = "Open WSM Manager to view the runtime password."; return; }
+  if (!window.chrome?.webview) { $("password-message").textContent = `Open ${HOST.manager} to view the runtime password.`; return; }
   window.chrome.webview.postMessage("runtime-password:get");
 };
 $("change-runtime-password").onclick = () => { $("password-change-form").hidden = !$("password-change-form").hidden; };
@@ -691,7 +693,7 @@ $("save-runtime-password").onclick = () => {
   if (value.length < 8 || value.length > 128 || !/^[\x20-\x7e]+$/.test(value)) {
     message.textContent = "Use 8–128 standard printable characters."; return;
   }
-  if (!window.chrome?.webview) { message.textContent = "Open WSM Manager to change the password."; return; }
+  if (!window.chrome?.webview) { message.textContent = `Open ${HOST.manager} to change the password.`; return; }
   $("save-runtime-password").disabled = true; message.textContent = "Changing password…";
   window.chrome.webview.postMessage("runtime-password:set:" + value);
 };
@@ -748,7 +750,7 @@ async function checkStorage() {
 
 $("free-space").onclick = async () => {
   const r = await api("/api/vm/compact", { method: "POST" }).catch(() => null);
-  toast(r && r.ok ? "WSM will free up space the next time no Mac app is open for a few minutes." : "Couldn't schedule that. Try again.", r && r.ok ? "ok" : "bad");
+  toast(r && r.ok ? `${HOST.brand} will free up space the next time no Mac app is open for a few minutes.` : "Couldn't schedule that. Try again.", r && r.ok ? "ok" : "bad");
 };
 
 refreshApps();

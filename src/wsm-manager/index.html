@@ -5,6 +5,7 @@
   <meta name="viewport" content="width=device-width, initial-scale=1" />
   <title>WSM</title>
   <link rel="stylesheet" href="/ui/styles.css" />
+  <script src="/ui/platform.js"></script>
 </head>
 <body>
   <div class="aurora" aria-hidden="true"><i></i><i></i><i></i></div>
@@ -42,7 +43,7 @@
         <span></span>
       </div>
       <h2>Bring your first Mac app</h2>
-      <p>Drop a <kbd>.dmg</kbd>, <kbd>.pkg</kbd>, <kbd>.zip</kbd> or <kbd>.app</kbd> here, or double-click one in File Explorer. It lands on your Desktop and in Start, and opens in its own window.</p>
+      <p data-linux-html="Drop a &lt;kbd&gt;.dmg&lt;/kbd&gt;, &lt;kbd&gt;.pkg&lt;/kbd&gt;, &lt;kbd&gt;.zip&lt;/kbd&gt; or &lt;kbd&gt;.app&lt;/kbd&gt; here, or open one from your file manager. It lands in your app menu and opens in its own window.">Drop a <kbd>.dmg</kbd>, <kbd>.pkg</kbd>, <kbd>.zip</kbd> or <kbd>.app</kbd> here, or double-click one in File Explorer. It lands on your Desktop and in Start, and opens in its own window.</p>
       <button class="btn primary" id="empty-add">Choose a file</button>
     </section>
   </main>
@@ -80,11 +81,11 @@
             <div><button class="btn" id="rt-toggle">Sleep</button> <button class="btn" id="rt-stop">Shut down</button></div>
           </div>
           <div class="row">
-            <div><div class="row-title">Start with Windows</div><div class="row-sub">Start WSM and its runtime automatically when you sign in.</div></div>
+            <div><div class="row-title" data-linux="Start when you sign in">Start with Windows</div><div class="row-sub" data-linux="Start LSM and its runtime automatically when you sign in.">Start WSM and its runtime automatically when you sign in.</div></div>
             <button class="btn" id="auto-start-toggle" type="button" aria-pressed="false">Off</button>
           </div>
           <div class="row">
-            <div><div class="row-title">Mac app size</div><div class="row-sub" id="ui-scale-note">How big Mac apps and their text appear. Auto matches Windows' display scaling.</div></div>
+            <div><div class="row-title">Mac app size</div><div class="row-sub" id="ui-scale-note" data-linux="How big Mac apps and their text appear. Auto follows your desktop's scaling.">How big Mac apps and their text appear. Auto matches Windows' display scaling.</div></div>
             <select id="ui-scale-select" aria-label="Mac app size">
               <option value="auto">Auto</option>
               <option value="100">100%</option>
@@ -96,7 +97,7 @@
             </select>
           </div>
           <div class="row">
-            <div><div class="row-title">Free memory when idle</div><div class="row-sub" id="idle-shutdown-note">Shut macOS down 10 minutes after the last Mac app closes, instead of pausing it. Gives its memory back to Windows; the next app takes longer to open.</div></div>
+            <div><div class="row-title">Free memory when idle</div><div class="row-sub" id="idle-shutdown-note" data-linux="Shut macOS down 10 minutes after the last Mac app closes, instead of pausing it. Gives its memory back to Linux; the next app takes longer to open.">Shut macOS down 10 minutes after the last Mac app closes, instead of pausing it. Gives its memory back to Windows; the next app takes longer to open.</div></div>
             <button class="btn" id="idle-shutdown-toggle" type="button" aria-pressed="false">Off</button>
           </div>
           <div class="row">
@@ -114,7 +115,7 @@
               <div class="row-title">Storage</div>
               <div class="row-sub" id="storage-note">—</div>
             </div>
-            <button class="btn" id="free-space" title="Gives unused space inside macOS back to Windows. Runs the next time no Mac app is open.">Free up space</button>
+            <button class="btn" id="free-space" title="Gives unused space inside macOS back to Windows. Runs the next time no Mac app is open." data-linux-title="Gives unused space inside macOS back to Linux. Runs the next time no Mac app is open.">Free up space</button>
           </div>
           <div class="row">
             <div>
@@ -142,7 +143,7 @@
         <div class="group-card">
           <div class="password-settings">
             <div class="row-title">Runtime password</div>
-            <div class="row-sub">Use this password when a Mac app asks for authorization. WSM wakes the runtime when you change it.</div>
+            <div class="row-sub" data-linux="Use this password when a Mac app asks for authorization. LSM wakes the runtime when you change it.">Use this password when a Mac app asks for authorization. WSM wakes the runtime when you change it.</div>
             <div class="password-line">
               <input id="runtime-password" type="password" readonly value="" placeholder="Hidden" autocomplete="off" aria-label="Current runtime password" />
               <button class="btn" id="show-runtime-password" type="button">Show</button>
@@ -163,7 +164,7 @@
         <h3>USB devices</h3>
         <div class="group-card">
           <div class="row"><div><div class="row-title">iPhone, iPad and Bluetooth (experimental)</div>
-            <div class="row-sub">Give an iPhone, iPad or a separate USB Bluetooth adapter to macOS. A WinUSB driver may be required, and Windows can't use the device while it's connected. macOS works with Apple-compatible (Broadcom) Bluetooth adapters. AirDrop and iPhone Mirroring aren't available.</div></div>
+            <div class="row-sub" data-linux="Give an iPhone, iPad or a separate USB Bluetooth adapter to macOS. Linux can't use the device while it's connected. macOS works with Apple-compatible (Broadcom) Bluetooth adapters. AirDrop and iPhone Mirroring aren't available.">Give an iPhone, iPad or a separate USB Bluetooth adapter to macOS. A WinUSB driver may be required, and Windows can't use the device while it's connected. macOS works with Apple-compatible (Broadcom) Bluetooth adapters. AirDrop and iPhone Mirroring aren't available.</div></div>
             <button class="btn" id="usb-refresh">Refresh</button></div>
           <div id="usb-devices" aria-live="polite" class="row-sub"></div>
         </div>
@@ -174,8 +175,8 @@
         <div class="group-card">
           <div class="row">
             <div>
-              <div class="row-title">Windows drives in macOS</div>
-              <div class="row-sub">Your drives are in Finder under Windows, with your Desktop, Documents and Downloads in the sidebar. Drag files from File Explorer onto a Mac app to open them.</div>
+              <div class="row-title" data-linux="Linux files in macOS">Windows drives in macOS</div>
+              <div class="row-sub" data-linux="Your home folder is in Finder under Linux, with your Desktop, Documents and Downloads in the sidebar. Drag files from your file manager onto a Mac app to open them.">Your drives are in Finder under Windows, with your Desktop, Documents and Downloads in the sidebar. Drag files from File Explorer onto a Mac app to open them.</div>
             </div>
             <button class="btn" id="open-shared">Show in Finder</button>
           </div>
@@ -187,7 +188,7 @@
         <div class="group-card">
           <div class="row">
             <div>
-              <div class="row-title">WSM <span id="update-current"></span></div>
+              <div class="row-title"><span data-linux="LSM">WSM</span> <span id="update-current"></span></div>
               <div class="row-sub" id="update-note" role="status" aria-live="polite">Checks for updates once a day.</div>
             </div>
             <button class="btn" id="update-action">Check now</button>
@@ -222,7 +223,7 @@
         </div>
       </section>
 
-      <p class="about"><img src="/ui/wsm.png" alt="" /><span id="about">WSM 0.3</span></p>
+      <p class="about"><img src="/ui/wsm.png" alt="" /><span id="about" data-linux="LSM 0.3">WSM 0.3</span></p>
     </div>
   </aside>
 

@@ -119,4 +119,9 @@ else()
 
     add_executable(lsmlaunch src/wsm_app_launcher.cpp)
     target_link_libraries(lsmlaunch PRIVATE wsm-core)
+
+    pkg_check_modules(WEBKIT REQUIRED IMPORTED_TARGET webkit2gtk-4.1)
+    add_executable(LsmManager src/wsm_manager_launcher_linux.cpp src/runtime_password.cpp)
+    target_include_directories(LsmManager PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/include")
+    target_link_libraries(LsmManager PRIVATE wsm-core PkgConfig::GTK3 PkgConfig::WEBKIT)
 endif()
