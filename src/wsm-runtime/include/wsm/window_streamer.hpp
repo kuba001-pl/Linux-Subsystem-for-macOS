@@ -13,6 +13,9 @@
 // inside the runtime show whatever is on top there; the macOS menu bar is not mirrored yet.
 #include "wsm/compositor.hpp"
 #include "wsm/protocol.hpp"
+#ifndef _WIN32
+#include "wsm/posix_process.hpp"
+#endif
 
 #include <atomic>
 #include <condition_variable>
@@ -264,9 +267,14 @@ private:
     std::mutex clip_mu_;
     std::string last_clip_;
     std::mutex sh_mu_;
+#ifdef _WIN32
     void* sh_proc_ = nullptr;   // persistent ssh + zsh -s
     void* sh_in_ = nullptr;
     void* sh_out_ = nullptr;
+#else
+    core::ChildProcess sh_;            // persistent ssh + zsh -s (sh_mu_)
+    std::atomic<int> sh_pid_{-1};      // its pid while it runs: stop() ends it without sh_mu_
+#endif
     std::atomic<int64_t> last_raise_ms_{0};
     std::atomic<uint32_t> last_raise_pid_{0};
     std::atomic<uint32_t> suppressed_buttons_{0};
@@ -296,7 +304,11 @@ private:
     std::condition_variable in_cv_;
     std::deque<std::string> in_q_;
 
+#ifdef _WIN32
     void* watch_proc_ = nullptr;  // HANDLE of the ssh process
+#else
+    std::atomic<int> watch_pid_{-1};   // pid of the ssh process while it runs (kick, stop)
+#endif
     std::thread watch_thread_, capture_thread_, input_thread_, setup_thread_, menubar_thread_, dump_thread_;
 };
 

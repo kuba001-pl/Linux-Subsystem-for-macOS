@@ -84,10 +84,20 @@ body {
   user-select: none;
   overflow: hidden;
 }
+/* Linux has no Mica behind the window: the page brings its own dark base (LsmManager paints the
+   same colour before the page loads). */
+/* The tertiary ink, lifted to AA (4.5:1 or more) on every surface over that solid base; Mica
+   lightens Windows' backdrop instead. */
+html.host-linux { background: #10121a; --ink-3: #959eb2; }
+/* Linux's UI fonts run wider than Segoe: keep a row's pair of buttons on one line. */
+html.host-linux .row > div:has(> .btn + .btn) { display: flex; gap: 8px; flex: none; }
 button, a, input { font: inherit; color: inherit; }
 button { cursor: default; }
 svg { width: 16px; height: 16px; fill: none; stroke: currentColor; stroke-width: 1.6; stroke-linecap: round; stroke-linejoin: round; }
 :focus-visible { outline: 2px solid var(--accent); outline-offset: 3px; border-radius: var(--r-sm); }
+/* Headings get focus from script so screen readers announce a new step; they aren't controls.
+   (WebKitGTK rings them; WebView2 doesn't.) */
+html.host-linux h2[tabindex="-1"]:focus-visible { outline: none; }
 
 /* ---------- ambient aurora (behind the content well) ---------- */
 .aurora { position: fixed; inset: -20%; z-index: -1; pointer-events: none; filter: blur(70px); opacity: .9; }

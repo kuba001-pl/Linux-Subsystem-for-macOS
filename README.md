@@ -13,6 +13,43 @@ Please search existing [issues](https://github.com/mxhm11cr/WSM/issues) before o
 
 [Download 0.2.6](https://github.com/mxhm11cr/WSM/releases/download/v0.2.6/WSM-Setup-0.2.6.exe) · [Getting started](#getting-started) · [Discord](https://discord.gg/xYSAg4SfAJ) · [Features](#features) · [Screenshots](#screenshots) · [Performance](#performance) · [How it works](#how-it-works) · [FAQ](#faq)
 
+## LSM: WSM on Linux
+
+**LSM (Linux Subsystem for macOS)** is the Linux port of WSM: the same macOS runtime and the same
+app library, with each Mac app in its own window on your Linux desktop. It runs on KVM with
+[reims-vgpu](https://github.com/steelbrain/reims-vgpu)'s QEMU and virtual GPU, and works on KDE
+Plasma, GNOME and wlroots desktops, on Wayland (through XWayland) or X11.
+
+**Requirements:** an x86-64 PC with virtualization on in firmware and `/dev/kvm` usable by your
+account (the `kvm` group); Linux 7.2 or newer (reims-vgpu's requirement for its virtual GPU); a
+Vulkan-capable GPU; 8 GB RAM or more (16 GB for iOS Simulator); an SSD with room for macOS
+(about 20 GB after setup, more during it); Arch/CachyOS, Debian/Ubuntu or Fedora for the
+one-command install.
+
+**Install** (as your own user; `sudo` is used for packages only):
+
+```sh
+git clone https://github.com/kuba001-pl/Linux-Subsystem-for-macOS
+cd Linux-Subsystem-for-macOS
+scripts/install.sh
+```
+
+This installs the packages LSM needs, builds it, puts `lsm`, `lsmd`, `lsmlaunch` and `LsmManager`
+in `~/.local/bin` with an app-menu entry, and builds `reims-ctl` with its QEMU from the pinned
+reims-vgpu commit WSM ships, with WSM's patches (expect 15–40 minutes for that step). macOS, its
+disk and LSM's settings live in `~/.local/share/lsm`. Then open **LSM** from your app menu and
+follow setup, which downloads macOS from Apple. Options: `--dry-run` prints every step,
+`--no-deps` skips the packages, `--no-reims` skips reims-ctl, `--prefix` and `--root` move the
+install and the data. To update, pull the new release and run `scripts/install.sh` again: the
+runtime, apps and settings stay.
+
+**Differences from Windows:** Mac apps get app-menu entries instead of Start-menu and desktop
+shortcuts; your home folder appears in macOS's Finder instead of Windows drives; updates are
+installed by running the installer again; giving a USB device to macOS needs access to its
+device node. With `GDK_BACKEND=wayland` the windows run natively on Wayland, but Wayland doesn't
+let LSM place them, so the macOS menu bar strip and window-position sync need XWayland (the
+default).
+
 ## See it running
 
 ### iOS Simulator on Windows
@@ -205,7 +242,13 @@ The macOS runtime needs to start after a full shutdown. Opening an app while it 
 
 ## Building from source
 
-The native components use C++20, CMake, MSVC and WebView2. Extract the Microsoft.Web.WebView2 SDK into `third_party/webview2`, or configure `-DWSM_WEBVIEW2_DIR=<SDK directory>`. The Windows CI workflow documents a pinned SDK version and builds the native targets with selected headless tests. Release packaging additionally needs the prepared runtime binaries and firmware; CI does not prove that real macOS installation or app/device workflows work.
+On Linux: install the packages `scripts/install.sh` lists for your distribution (or run it with
+`--dry-run` to see them), then `scripts/check.sh -DLSM_BUILD_RUNTIME=ON` configures, builds and runs
+the tests (the compositor test opens real windows briefly). Platform code sits in `#ifdef _WIN32`
+islands or `*_linux.cpp` files beside the Windows code, whose behaviour is unchanged (Windows-style
+path literals go through `wsm::host_path`, the same string on Windows).
+
+On Windows, the native components use C++20, CMake, MSVC and WebView2. Extract the Microsoft.Web.WebView2 SDK into `third_party/webview2`, or configure `-DWSM_WEBVIEW2_DIR=<SDK directory>`. The Windows CI workflow documents a pinned SDK version and builds the native targets with selected headless tests. Release packaging additionally needs the prepared runtime binaries and firmware; CI does not prove that real macOS installation or app/device workflows work.
 
 ## Contributing, support and security
 

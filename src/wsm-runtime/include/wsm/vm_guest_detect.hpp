@@ -1,4 +1,5 @@
 #pragma once
+#ifdef _WIN32
 #include <windows.h>
 #include <string>
 
@@ -35,3 +36,38 @@ inline std::string nested_vm_note() {
 }
 
 }  // namespace wsm::runtime
+#else
+#include <fstream>
+#include <string>
+
+namespace wsm::runtime {
+
+// The virtual machine product this Linux host itself runs in (DMI strings), or "" on real
+// hardware. LSM inside a VM is nested virtualization: the outer hypervisor hides CPU timer
+// features macOS relies on and its virtual graphics card has no Vulkan.
+inline std::string windows_vm_product() {
+    auto read = [](const char* name) {
+        std::ifstream f(std::string("/sys/class/dmi/id/") + name);
+        std::string v; std::getline(f, v);
+        return v;
+    };
+    const std::string id = read("sys_vendor") + " | " + read("product_name") + " | " + read("bios_vendor");
+    struct { const char* needle; const char* product; } known[] = {
+        {"VMware", "VMware"}, {"VirtualBox", "VirtualBox"}, {"innotek", "VirtualBox"},
+        {"Virtual Machine", "Hyper-V"}, {"QEMU", "QEMU/KVM"}, {"KVM", "QEMU/KVM"}, {"Parallels", "Parallels"},
+        {"Xen", "Xen"}, {"Amazon EC2", "Amazon EC2"}, {"Google Compute Engine", "Google Cloud"}, {"BHYVE", "bhyve"},
+    };
+    for (const auto& k : known)
+        if (id.find(k.needle) != std::string::npos) return k.product;
+    return "";
+}
+
+inline std::string nested_vm_note() {
+    const std::string vm = windows_vm_product();
+    if (vm.empty()) return "";
+    return " Linux itself is running in a virtual machine (" + vm + "). LSM needs to run on a real PC: inside "
+           "a virtual machine its macOS gets no graphics acceleration and unreliable timers, and setup cannot finish.";
+}
+
+}  // namespace wsm::runtime
+#endif

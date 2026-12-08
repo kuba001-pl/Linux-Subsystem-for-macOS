@@ -41,6 +41,15 @@ struct HostSystemReport {
     GpuAdapterInfo primary_gpu;
     std::string wsm_root;
     uint64_t storage_free_bytes = 0;
+#ifndef _WIN32
+    // Linux runs the distro's QEMU and OVMF (or reims' QEMU when installed under the root).
+    std::string qemu_binary;
+    bool qemu_runs = false;
+    bool qemu_reims_gpu = false;
+    std::string qemu_audio_driver;
+    std::string ovmf_code_path;
+    bool ovmf_present = false;
+#endif
 };
 
 WhpxCapabilities probe_whpx(bool verify_partition_lifecycle = true);

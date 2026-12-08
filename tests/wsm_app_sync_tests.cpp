@@ -20,7 +20,12 @@
 #include "wsm/window_focus.hpp"
 #include "wsm/updater.hpp"
 #include "wsm/ssh_port.hpp"
+#ifdef _WIN32
 #include <windows.h>
+#else
+#include <sys/stat.h>
+#include <unistd.h>
+#endif
 #include <cstdlib>
 #include <filesystem>
 #include <fstream>
@@ -163,7 +168,12 @@ int main() {
     CHECK(setup_memory_mib(8077) == 4096);
     CHECK(qemu_extra_arg("dir=C:/Users/Alice Smith/payload") == "'dir=C:/Users/Alice Smith/payload'");
     CHECK(qemu_extra_arg("O'Neil") == "'O'\\''Neil'");
+#ifdef _WIN32
     CHECK(qemu_option_path("C:\\Users\\Alice, Smith") == "C:/Users/Alice,, Smith");
+#else
+    CHECK(qemu_option_path("/home/alice/Alice, Smith") == "/home/alice/Alice,, Smith");
+    CHECK(qemu_option_path("/home/alice/back\\slash") == "/home/alice/back\\slash");   // a file name character here
+#endif
     CHECK(payload_extra_args("C:/Users/Alice Smith/payload").find("-drive 'if=none,id=wsmpayload,driver=vvfat,dir=C:/Users/Alice Smith/payload,") == 0);
     CHECK(setup_memory_mib(16384) == 5120);
     CHECK(setup_memory_mib(8077, "memory_mib = 5120\n") == 5120);
@@ -368,9 +378,14 @@ int main() {
         }
     }
 
+#ifdef _WIN32
     const fs::path root = fs::temp_directory_path() / ("wsm-app-sync-test-" + std::to_string(GetCurrentProcessId()));
+#else
+    const fs::path root = fs::temp_directory_path() / ("wsm-app-sync-test-" + std::to_string(getpid()));
+#endif
     CHECK(!fs::exists(root));
     const auto standalone_ssh = root / "Standalone OpenSSH";
+#ifdef _WIN32
     fs::create_directories(standalone_ssh);
     for (auto name : {"ssh.exe", "scp.exe", "ssh-keygen.exe"}) { std::ofstream(standalone_ssh / name) << "test fixture"; }
     CHECK(find_ssh_tool("ssh", {root / "missing", standalone_ssh}) == fs::absolute(standalone_ssh / "ssh.exe"));
@@ -383,6 +398,29 @@ int main() {
     CHECK(process_runs_executable(GetCurrentProcessId(), own_executable));
     CHECK(!process_runs_executable(GetCurrentProcessId(), standalone_ssh / "ssh.exe"));
     CHECK(!process_runs_executable(0, own_executable));
+#else
+    // OpenSSH comes from PATH here: a complete set in a PATH folder is found, a partial one isn't.
+    fs::create_directories(standalone_ssh);
+    for (auto name : {"ssh", "scp", "ssh-keygen"}) {
+        std::ofstream(standalone_ssh / name) << "#!/bin/sh\n";
+        fs::permissions(standalone_ssh / name, fs::perms::owner_all);
+    }
+    const std::string previous_path = wsm::get_env("PATH");
+    CHECK(wsm::set_env("PATH", (root / "missing").string() + ":" + standalone_ssh.string()));
+    CHECK(find_ssh_tool("ssh") == standalone_ssh / "ssh");
+    CHECK(find_ssh_tool("scp") == standalone_ssh / "scp");
+    CHECK(find_ssh_tool("ssh-keygen") == standalone_ssh / "ssh-keygen");
+    CHECK(find_ssh_tool("../ssh").empty());
+    CHECK(ssh_tools_available());
+    fs::remove(standalone_ssh / "scp");
+    CHECK(!ssh_tools_available());
+    CHECK(wsm::set_env("PATH", previous_path));
+    const std::string own_executable = wsm::core::current_exe_path();
+    CHECK(!own_executable.empty());
+    CHECK(process_runs_executable(static_cast<uint32_t>(getpid()), own_executable));
+    CHECK(!process_runs_executable(static_cast<uint32_t>(getpid()), standalone_ssh / "ssh"));
+    CHECK(!process_runs_executable(0, own_executable));
+#endif
     CHECK(qmp_status_name("{\"return\":{\"status\": \"paused\",\"running\":false}}") == "paused");
     CHECK(qmp_status_name("{\"return\":{\"status\":\"running\"}}") == "running");
     CHECK(qmp_status_name("{\"error\":{}}").empty());
@@ -390,7 +428,11 @@ int main() {
     CHECK(unexpected_setup_stop("guest-panicked"));
     CHECK(!unexpected_setup_stop("running"));
     CHECK(!unexpected_setup_stop("shutdown"));
+#ifdef _WIN32
     for (auto name : {"ssh.exe", "scp.exe", "ssh-keygen.exe"}) fs::remove(standalone_ssh / name);
+#else
+    for (auto name : {"ssh", "scp", "ssh-keygen"}) fs::remove(standalone_ssh / name);
+#endif
     fs::remove(standalone_ssh);
     fs::create_directories(root / "runtime" / "config" / "guest");
     CHECK(!wsm::core::QmpUnixClient((root / "missing-qmp.sock").string()).type_ascii_text("test"));
@@ -399,10 +441,18 @@ int main() {
     { std::ofstream(ssh_key) << "test key"; }
     CHECK(ssh_private_key_path(root.string()) == ssh_key.string());
     CHECK(restrict_to_current_account(ssh_key));
+#ifdef _WIN32
     char previous_local[MAX_PATH]{};
     const DWORD previous_len = GetEnvironmentVariableA("LOCALAPPDATA", previous_local, MAX_PATH);
     CHECK(previous_len > 0 && previous_len < MAX_PATH);
     CHECK(SetEnvironmentVariableA("LOCALAPPDATA", root.string().c_str()));
+#else
+    // The protected per-install copy lives under the user's data directory.
+    struct stat key_mode{};
+    CHECK(::stat(ssh_key.c_str(), &key_mode) == 0 && (key_mode.st_mode & 0777) == 0600);
+    const std::string previous_data = wsm::get_env("XDG_DATA_HOME");
+    CHECK(wsm::set_env("XDG_DATA_HOME", root.string()));
+#endif
     const std::string copy = ssh_private_key_path_impl(root.string(), true);
     CHECK(!copy.empty() && fs::path(copy) != ssh_key && same_key_contents(ssh_key, copy));
     const auto root2 = root / "second-install";
@@ -411,10 +461,19 @@ int main() {
     { std::ofstream(key2) << "different key"; }
     const std::string copy2 = ssh_private_key_path_impl(root2.string(), true);
     CHECK(!copy2.empty() && copy2 != copy && same_key_contents(key2, copy2));
+#ifdef _WIN32
     CHECK(SetEnvironmentVariableA("LOCALAPPDATA", previous_local));
+#else
+    if (previous_data.empty()) ::unsetenv("XDG_DATA_HOME");
+    else CHECK(wsm::set_env("XDG_DATA_HOME", previous_data));
+#endif
     fs::remove(fs::path(copy)); fs::remove(fs::path(copy).parent_path());
     fs::remove(fs::path(copy2)); fs::remove(fs::path(copy2).parent_path());
+#ifdef _WIN32
     fs::remove(root / "WSM" / "ssh"); fs::remove(root / "WSM");
+#else
+    fs::remove(root / "lsm-keys");
+#endif
     fs::remove(key2); fs::remove(key2.parent_path()); fs::remove(key2.parent_path().parent_path());
     fs::remove(key2.parent_path().parent_path().parent_path()); fs::remove(root2);
     fs::remove(ssh_key);
@@ -435,6 +494,7 @@ int main() {
     CHECK(fs::exists(redirected / "report.txt"));
     { std::ifstream in(redirected / "report.txt"); std::string content; std::getline(in, content); CHECK(content == "setup log content"); }
     CHECK(!write_diagnostic_report({root / "missing-desktop"}, "report.txt", "x", report_path));
+#ifdef _WIN32   // Start menu shortcuts (.lnk); shell integration's Linux entries have their own tests
     const auto programs = root / "start", desktop = root / "desktop";
     fs::create_directories(programs); fs::create_directories(desktop);
     { std::ofstream(programs / "Sketch.lnk") << "existing Windows shortcut";
@@ -448,6 +508,7 @@ int main() {
     CHECK(!fs::exists(desktop / "Sketch (macOS 2).lnk"));
     CHECK(create_app_shortcuts_in("Čarobnjak", "com.example.unicode", "", programs, desktop, link));
     CHECK(fs::exists(desktop / L"Čarobnjak.lnk"));
+#endif
     const auto db = (root / "apps.json").string();
     AppRegistry apps(db);
     AppBundleInfo app; app.id = "com.example.app"; app.name = "An \"App\" {Example}";
@@ -499,10 +560,18 @@ int main() {
     CHECK(change_runtime_password_with_runner(root.string(), "fourth password 000", error, fake_guest));
     CHECK(!fs::exists(pending_file));
     CHECK(read_runtime_password(root.string(), value, error) && value == "fourth password 000");
+#ifndef _WIN32
+    // The saved password: this user's alone, in a folder others can't list.
+    struct stat password_mode{}, guest_mode{};
+    CHECK(::stat(password_file.c_str(), &password_mode) == 0 && (password_mode.st_mode & 0777) == 0600);
+    CHECK(::stat(password_file.parent_path().c_str(), &guest_mode) == 0 && (guest_mode.st_mode & 0077) == 0);
+#endif
+#ifdef _WIN32
     fs::remove(programs / "Sketch.lnk"); fs::remove(programs / "Sketch (macOS).lnk");
     fs::remove(desktop / "Sketch.lnk"); fs::remove(desktop / "Sketch (macOS).lnk");
     fs::remove(programs / L"Čarobnjak.lnk"); fs::remove(desktop / L"Čarobnjak.lnk");
     fs::remove(programs); fs::remove(desktop);
+#endif
     fs::remove(redirected / "report.txt"); fs::remove(redirected);
     fs::remove(password_file); fs::remove(root / "apps.json");
     fs::remove(root / "runtime" / "config" / "guest"); fs::remove(root / "runtime" / "config");

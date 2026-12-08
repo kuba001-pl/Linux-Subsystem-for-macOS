@@ -2,6 +2,7 @@
 #include <iostream>
 #include <string>
 
+#ifdef _WIN32
 int main(int argc, char**) {
     if (argc > 1) { Sleep(INFINITE); return 0; }
     wchar_t path[32768]{}; GetModuleFileNameW(nullptr, path, 32768);
@@ -37,3 +38,30 @@ int main(int argc, char**) {
     std::cout << "Owned children stop, unrelated processes survive, relaunch is blocked.\n";
     return 0;
 }
+#else
+#include "wsm/paths.hpp"
+#include <unistd.h>
+
+int main(int argc, char**) {
+    if (argc > 1) { pause(); return 0; }
+    const std::string self = wsm::core::current_exe_path();
+    if (self.empty()) return 1;
+    wsm::core::SpawnOptions unowned;
+    unowned.owned = false;
+    wsm::core::ChildProcess outside, owned, rejected;
+    if (!outside.spawn({self, "--child"}, unowned)) return 1;
+    const auto cleanup_outside = [&] { outside.kill(); outside.wait(3000); };
+    if (!wsm::runtime::initialize_child_processes()) { cleanup_outside(); return 2; }
+    if (!owned.spawn({self, "--child"}, {})) { cleanup_outside(); return 3; }
+    const bool supervised = owned.running();
+    wsm::runtime::stop_child_processes();
+    const bool stopped = owned.wait(5000);
+    const bool unrelated_alive = outside.running();
+    const bool relaunch_blocked = !rejected.spawn({self, "--child"}, {});
+    if (!relaunch_blocked) { rejected.kill(); rejected.wait(2000); }
+    cleanup_outside();
+    if (!supervised || !stopped || !unrelated_alive || !relaunch_blocked) return 4;
+    std::cout << "Owned children stop, unrelated processes survive, relaunch is blocked.\n";
+    return 0;
+}
+#endif

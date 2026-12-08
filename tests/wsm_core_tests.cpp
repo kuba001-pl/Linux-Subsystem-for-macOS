@@ -6,9 +6,13 @@
 #include "wsm/guest_bridge.hpp"
 #include "wsm/shell_integration.hpp"
 
-#include <winsock2.h>
-#include <ws2tcpip.h>
+#include "wsm/host_os.hpp"
+#include "wsm/socket_compat.hpp"
+#ifdef _WIN32
 #include <windows.h>
+#else
+#include "wsm/host_codes.hpp"
+#endif
 
 #include <cassert>
 #include <cstring>
@@ -18,7 +22,12 @@
 #include <thread>
 #include <vector>
 
+#ifdef _WIN32
 #pragma comment(lib, "ws2_32.lib")
+const std::string kTmp = "F:\\WSM\\cache\\tmp";
+#else
+const std::string kTmp = (std::filesystem::temp_directory_path() / "lsm-core-tests").string();
+#endif
 
 #define WSM_CHECK(cond) do { \
     if (!(cond)) { \
@@ -55,22 +64,31 @@ int main() {
     std::cout << "[test] 4. SharedFolderManager path traversal security...\n";
     wsm::services::SharedFolderManager sfm;
     std::string err;
+#ifdef _WIN32
     WSM_CHECK(!sfm.add_mapping({"bad", "C:\\", "/Volumes/C", false}, err)); // Must block C:\ root
     WSM_CHECK(sfm.add_mapping({"shared", "F:\\WSM\\runtime\\shared", "/Volumes/WSM-Shared", false}, err));
     std::string resolved;
     WSM_CHECK(sfm.resolve_safe_host_path("shared", "docs/readme.txt", resolved));
     WSM_CHECK(!sfm.resolve_safe_host_path("shared", "../../Windows/System32", resolved)); // Must block traversal
+#else
+    std::filesystem::create_directories(kTmp + "/shared");
+    WSM_CHECK(!sfm.add_mapping({"bad", "/", "/Volumes/root", false}, err)); // Must block the / root
+    WSM_CHECK(sfm.add_mapping({"shared", kTmp + "/shared", "/Volumes/LSM-Shared", false}, err));
+    std::string resolved;
+    WSM_CHECK(sfm.resolve_safe_host_path("shared", "docs/readme.txt", resolved));
+    WSM_CHECK(!sfm.resolve_safe_host_path("shared", "../../../etc/passwd", resolved)); // Must block traversal
+#endif
 
     std::cout << "[test] 5. Mach-O x86_64 & ARM64 & Universal header parser...\n";
-    std::filesystem::create_directories("F:\\WSM\\cache\\tmp");
+    std::filesystem::create_directories(kTmp);
     auto write_u32s = [](const std::string& p, const std::vector<uint32_t>& words) {
         std::ofstream f(p, std::ios::binary | std::ios::trunc);
         f.write(reinterpret_cast<const char*>(words.data()), words.size() * sizeof(uint32_t));
     };
-    write_u32s("F:\\WSM\\cache\\tmp\\test_x64.macho", {0xFEEDFACFu, 0x01000007u});
-    write_u32s("F:\\WSM\\cache\\tmp\\test_arm64.macho", {0xFEEDFACFu, 0x0100000Cu});
-    WSM_CHECK(wsm::runtime::inspect_macho_architecture("F:\\WSM\\cache\\tmp\\test_x64.macho") == wsm::runtime::BinaryArch::X86_64);
-    WSM_CHECK(wsm::runtime::inspect_macho_architecture("F:\\WSM\\cache\\tmp\\test_arm64.macho") == wsm::runtime::BinaryArch::Arm64);
+    write_u32s(kTmp + wsm::host_path("\\test_x64.macho"), {0xFEEDFACFu, 0x01000007u});
+    write_u32s(kTmp + wsm::host_path("\\test_arm64.macho"), {0xFEEDFACFu, 0x0100000Cu});
+    WSM_CHECK(wsm::runtime::inspect_macho_architecture(kTmp + wsm::host_path("\\test_x64.macho")) == wsm::runtime::BinaryArch::X86_64);
+    WSM_CHECK(wsm::runtime::inspect_macho_architecture(kTmp + wsm::host_path("\\test_arm64.macho")) == wsm::runtime::BinaryArch::Arm64);
 
     std::cout << "[test] 6. VK -> macOS keycode translation...\n";
     WSM_CHECK(wsm::compositor::vk_to_mac_keycode('A') == 0x00);
@@ -79,8 +97,10 @@ int main() {
 
     std::cout << "[test] 7. End-to-end GuestBridge -> DirectComposition TCP loopback...\n";
     {
+#ifdef _WIN32
         WSADATA wsa{};
         WSM_CHECK(WSAStartup(MAKEWORD(2, 2), &wsa) == 0);
+#endif
         SOCKET srv = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
         WSM_CHECK(srv != INVALID_SOCKET);
         sockaddr_in addr{};
@@ -124,7 +144,7 @@ int main() {
             send(cli, reinterpret_cast<const char*>(&hdr), sizeof(hdr), 0);
             send(cli, reinterpret_cast<const char*>(wbuf.data()), static_cast<int>(wbuf.size()), 0);
 
-            Sleep(200);
+            wsm::sleep_ms(200);
 
             wsm::proto::WindowFrameHeader fh{};
             fh.window_id = 4242;
@@ -141,12 +161,12 @@ int main() {
             send(cli, reinterpret_cast<const char*>(&hdr), sizeof(hdr), 0);
             send(cli, reinterpret_cast<const char*>(fbuf.data()), static_cast<int>(fbuf.size()), 0);
 
-            Sleep(300);
+            wsm::sleep_ms(300);
             closesocket(cli);
         });
 
-        for (int i = 0; i < 60 && bridge.frames_received() < 2; ++i) Sleep(25);
-        Sleep(150);
+        for (int i = 0; i < 60 && bridge.frames_received() < 2; ++i) wsm::sleep_ms(25);
+        wsm::sleep_ms(150);
         auto wins = comp.list_windows();
         std::cout << "       frames_received=" << bridge.frames_received() << " wins=" << wins.size() << "\n";
         WSM_CHECK(wins.size() == 1);
@@ -159,9 +179,11 @@ int main() {
         mock_guest.join();
         closesocket(srv);
         comp.destroy_window(4242);
-        Sleep(50);
+        wsm::sleep_ms(50);
         comp.stop();
+#ifdef _WIN32
         WSACleanup();
+#endif
     }
 
     std::cout << "[test] 8. Apple .icns -> Windows .ico converter...\n";
@@ -173,11 +195,11 @@ int main() {
             0x89,'P','N','G',0x0D,0x0A,0x1A,0x0A,
             0,0,0,0, 0,0,0,0
         };
-        std::ofstream f("F:\\WSM\\cache\\tmp\\test.icns", std::ios::binary | std::ios::trunc);
+        std::ofstream f(kTmp + wsm::host_path("\\test.icns"), std::ios::binary | std::ios::trunc);
         f.write(reinterpret_cast<const char*>(icns.data()), icns.size());
         f.close();
-        WSM_CHECK(wsm::runtime::convert_icns_to_ico("F:\\WSM\\cache\\tmp\\test.icns", "F:\\WSM\\cache\\tmp\\test.ico"));
-        WSM_CHECK(std::filesystem::file_size("F:\\WSM\\cache\\tmp\\test.ico") == 22 + 16);
+        WSM_CHECK(wsm::runtime::convert_icns_to_ico(kTmp + wsm::host_path("\\test.icns"), kTmp + wsm::host_path("\\test.ico")));
+        WSM_CHECK(std::filesystem::file_size(kTmp + wsm::host_path("\\test.ico")) == 22 + 16);
     }
 
     std::cout << "[test] ALL 8 CORE & INTEGRATION TESTS PASSED!\n";

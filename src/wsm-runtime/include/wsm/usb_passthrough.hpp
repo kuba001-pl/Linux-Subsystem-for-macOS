@@ -1,4 +1,5 @@
 #pragma once
+#ifdef _WIN32
 #include <windows.h>
 #include <cstdint>
 #include <string>
@@ -57,3 +58,46 @@ inline bool enumerate_apple_usb(const std::string& root, std::vector<UsbAppleDev
     return ok;
 }
 }
+#else
+#include <cstdint>
+#include <filesystem>
+#include <fstream>
+#include <string>
+#include <vector>
+
+namespace wsm::runtime {
+// Apple devices (iPhone, iPad) and USB Bluetooth adapters (device class 0xE0). An adapter given
+// to macOS is unavailable to Linux meanwhile; macOS drives only Apple-compatible (Broadcom)
+// Bluetooth chips by itself.
+struct UsbAppleDevice { unsigned bus, address, product, vendor = 0x05ac; bool bluetooth = false; };
+
+// Enumerate from sysfs (the bus and device numbers QEMU's usb-host uses). Listing opens nothing;
+// attaching needs access to the device node (udev rule or plugdev group) and a user action.
+inline bool enumerate_apple_usb(const std::string&, std::vector<UsbAppleDevice>& result) {
+    namespace fs = std::filesystem;
+    std::error_code ec;
+    fs::directory_iterator it("/sys/bus/usb/devices", ec);
+    if (ec) return false;
+    auto read_hex = [](const fs::path& p) {
+        std::ifstream f(p); unsigned v = 0; f >> std::hex >> v; return f ? v : 0u;
+    };
+    auto read_dec = [](const fs::path& p) {
+        std::ifstream f(p); unsigned v = 0; f >> v; return f ? v : 0u;
+    };
+    for (const auto& entry : it) {
+        const fs::path d = entry.path();
+        if (!fs::exists(d / "idVendor", ec)) continue;   // interfaces and hubs' ports have none
+        const unsigned cls = read_hex(d / "bDeviceClass");
+        if (cls == 9) continue;                           // never hubs
+        const unsigned vendor = read_hex(d / "idVendor");
+        const bool apple = vendor == 0x05ac;
+        const bool bluetooth = cls == 0xE0 && read_hex(d / "bDeviceSubClass") == 0x01 &&
+                               read_hex(d / "bDeviceProtocol") == 0x01;
+        if (apple || bluetooth)
+            result.push_back({read_dec(d / "busnum"), read_dec(d / "devnum"), read_hex(d / "idProduct"), vendor,
+                              bluetooth && !apple});
+    }
+    return true;
+}
+}
+#endif

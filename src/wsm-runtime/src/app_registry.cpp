@@ -1,7 +1,12 @@
+#include "wsm/host_os.hpp"
 #include "wsm/paths.hpp"
 #include "wsm/app_registry.hpp"
 
+#ifdef _WIN32
 #include <windows.h>
+#else
+#include "wsm/posix_process.hpp"
+#endif
 
 #include <algorithm>
 #include <cstring>
@@ -271,8 +276,9 @@ bool AppRegistry::register_app(const std::string& raw_path, AppBundleInfo& out, 
     auto run_7z = [](const std::string& archive, const fs::path& out_dir) -> int {
         std::error_code ec;
         fs::create_directories(out_dir, ec);
+#ifdef _WIN32
         // Use CreateProcessA directly (never std::system / cmd.exe quote mangling!)
-        std::string cmd = "\"C:\\Program Files\\7-Zip\\7z.exe\" x -y -o\"" + out_dir.string() + "\" \"" + archive + "\"";
+        std::string cmd = wsm::host_path("\"C:\\Program Files\\7-Zip\\7z.exe\" x -y -o\"") + out_dir.string() + "\" \"" + archive + "\"";
         STARTUPINFOA si{};
         si.cb = sizeof(si);
         PROCESS_INFORMATION pi{};
@@ -286,6 +292,15 @@ bool AppRegistry::register_app(const std::string& raw_path, AppBundleInfo& out, 
         CloseHandle(pi.hThread);
         CloseHandle(pi.hProcess);
         return static_cast<int>(exit_code);
+#else
+        // 7-Zip from the distribution (p7zip's 7z, or 7-Zip's own 7zz), run directly: no shell.
+        std::string seven = wsm::core::find_executable_in_path("7z");
+        if (seven.empty()) seven = wsm::core::find_executable_in_path("7zz");
+        if (seven.empty()) return 99;
+        std::string output;   // its listing of every file, not wanted anywhere
+        const int code = wsm::core::run_process({seven, "x", "-y", "-o" + out_dir.string(), "--", archive}, &output, 120000);
+        return code < 0 ? 2 : code;   // could not run or timed out: a fatal error, as 7-Zip's own 2
+#endif
     };
 
     // Finds a genuine top-level .app bundle (valid Info.plist + MacOS executable, ignoring nested Frameworks/*.app helpers and __MACOSX)
@@ -298,8 +313,8 @@ bool AppRegistry::register_app(const std::string& raw_path, AppBundleInfo& out, 
             if (entry.path().extension() != ".app") continue;
             std::string s = entry.path().string();
             if (s.find("__MACOSX") != std::string::npos) continue;
-            if (s.find("\\Contents\\Frameworks\\") != std::string::npos) continue;
-            if (s.find("\\Contents\\Library\\") != std::string::npos) continue;
+            if (s.find(wsm::host_path("\\Contents\\Frameworks\\")) != std::string::npos) continue;
+            if (s.find(wsm::host_path("\\Contents\\Library\\")) != std::string::npos) continue;
             if (!fs::exists(entry.path() / "Contents" / "Info.plist", ec)) continue;
             if (!fs::exists(entry.path() / "Contents" / "MacOS", ec)) continue;
 
@@ -344,13 +359,13 @@ bool AppRegistry::register_app(const std::string& raw_path, AppBundleInfo& out, 
     if (fs::is_regular_file(path)) {
         // Also stage original package into W:\Applications (F:\WSM\fs\Applications) for native guest-side installation
         std::error_code copy_ec;
-        fs::create_directories(wsm::core::resolve_wsm_root() + "\\fs\\Applications", copy_ec);
-        fs::copy_file(path, fs::path(wsm::core::resolve_wsm_root() + "\\fs\\Applications") / fs::path(path).filename(),
+        fs::create_directories(wsm::core::resolve_wsm_root() + wsm::host_path("\\fs\\Applications"), copy_ec);
+        fs::copy_file(path, fs::path(wsm::core::resolve_wsm_root() + wsm::host_path("\\fs\\Applications")) / fs::path(path).filename(),
                       fs::copy_options::overwrite_existing, copy_ec);
 
         if (is_nested_container(path)) {
             std::string stem = fs::path(path).stem().string();
-            fs::path extract_dir = fs::path(wsm::core::resolve_wsm_root() + "\\runtime\\apps\\extracted") / stem;
+            fs::path extract_dir = fs::path(wsm::core::resolve_wsm_root() + wsm::host_path("\\runtime\\apps\\extracted")) / stem;
             std::error_code ec;
             fs::remove_all(extract_dir, ec);
 
@@ -359,7 +374,12 @@ bool AppRegistry::register_app(const std::string& raw_path, AppBundleInfo& out, 
             // even though all regular files and Info.plist/Mach-O binaries extracted cleanly.
             int rc = run_7z(path, extract_dir);
             if (rc == 99) {
+#ifdef _WIN32
                 err = "7-Zip executable not found at C:\\Program Files\\7-Zip\\7z.exe";
+#else
+                err = "7-Zip (7z or 7zz) was not found in PATH. Install your distribution's 7-Zip package "
+                      "(7zip on Arch and Fedora, 7zip or p7zip-full on Debian and Ubuntu), then try again.";
+#endif
                 return false;
             }
             if (rc >= 2 && fs::is_empty(extract_dir, ec)) {
@@ -395,7 +415,11 @@ bool AppRegistry::register_app(const std::string& raw_path, AppBundleInfo& out, 
             }
 
             if (!found_app) {
+#ifdef _WIN32
                 err = "No valid macOS .app bundle found inside extracted package (staged original in W:\\Applications for native macOS installation).";
+#else
+                err = "No valid macOS .app bundle found inside extracted package (staged original in the shared Applications folder for native macOS installation).";
+#endif
                 return false;
             }
         }

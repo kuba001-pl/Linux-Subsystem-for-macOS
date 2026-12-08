@@ -7,25 +7,56 @@
 //   wsmlaunch.exe <bundle-id>          open an installed Mac app
 //   wsmlaunch.exe --install <file>     install a .dmg/.pkg/.zip/.app (Explorer double-click)
 //   wsmlaunch.exe --background         start WSM's service at sign-in (warms the runtime)
+//
+// Linux: lsmlaunch, the Exec of each Mac app's .desktop entry, the .dmg/.pkg/.app handler and
+// the autostart entry, with the same arguments. A normal program; it starts lsmd (next to it)
+// detached, and says what went wrong on stderr and in a desktop dialog.
+#ifdef _WIN32
 #include <winsock2.h>
 #include <ws2tcpip.h>
 #include <windows.h>
 #include <shellapi.h>
 #include <commctrl.h>
+#else
+#include "wsm/host_os.hpp"
+#include "wsm/paths.hpp"
+#include "wsm/posix_process.hpp"
+#include "wsm/socket_compat.hpp"
+
+#include <fcntl.h>
+#include <signal.h>
+#include <sys/stat.h>
+
+#include <cstdlib>
+#include <iostream>
+#include <vector>
+#endif
 
 #include <filesystem>
 #include <string>
 
+#ifdef _WIN32
 #pragma comment(lib, "ws2_32.lib")
 #pragma comment(linker, "/manifestdependency:\"type='win32' name='Microsoft.Windows.Common-Controls' version='6.0.0.0' processorArchitecture='*' publicKeyToken='6595b64144ccf1df' language='*'\"")
+#endif
 
 namespace {
 
+#ifdef _WIN32
 std::wstring exe_dir() {
     wchar_t buf[MAX_PATH]{};
     GetModuleFileNameW(nullptr, buf, MAX_PATH);
     return std::filesystem::path(buf).parent_path().wstring();
 }
+#else
+std::filesystem::path exe_dir() {
+    return std::filesystem::path(wsm::core::current_exe_path()).parent_path();
+}
+
+bool have_display() {
+    return !wsm::get_env("WAYLAND_DISPLAY").empty() || !wsm::get_env("DISPLAY").empty();
+}
+#endif
 
 SOCKET connect_wsmd() {
     SOCKET s = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
@@ -39,14 +70,35 @@ SOCKET connect_wsmd() {
 bool ensure_service() {
     SOCKET s = connect_wsmd();
     if (s != INVALID_SOCKET) { closesocket(s); return true; }
+#ifdef _WIN32
     std::wstring path = exe_dir() + L"\\wsmd.exe";
     STARTUPINFOW si{}; si.cb = sizeof(si);
     PROCESS_INFORMATION pi{};
     if (!CreateProcessW(path.c_str(), nullptr, nullptr, nullptr, FALSE, CREATE_NO_WINDOW | DETACHED_PROCESS,
                         nullptr, exe_dir().c_str(), &si, &pi)) return false;
     CloseHandle(pi.hThread); CloseHandle(pi.hProcess);
+#else
+    // lsmd outlives this program; its output goes to <root>/logs/lsmd.log (started afresh once
+    // it passes 4 MiB) instead of nowhere, as there is no console to lose on Linux.
+    const std::filesystem::path logs = std::filesystem::path(wsm::core::resolve_wsm_root()) / "logs";
+    std::error_code ec;
+    std::filesystem::create_directories(logs, ec);
+    const std::string log_path = (logs / "lsmd.log").string();
+    struct stat st{};
+    const bool big = ::stat(log_path.c_str(), &st) == 0 && st.st_size > (4 << 20);
+    const std::filesystem::path lsmd = exe_dir() / "lsmd";
+    if (::access(lsmd.c_str(), X_OK) != 0) { std::cerr << "lsmlaunch: " << lsmd.string() << " is missing\n"; return false; }
+    const int log = ::open(log_path.c_str(), O_WRONLY | O_CREAT | O_CLOEXEC | (big ? O_TRUNC : O_APPEND), 0644);
+    const int pid = wsm::core::spawn_logged({lsmd.string()}, log);
+    if (log >= 0) ::close(log);
+    if (pid < 0) return false;
+#endif
     for (int i = 0; i < 100; ++i) {
+#ifdef _WIN32
         Sleep(100);
+#else
+        wsm::sleep_ms(100);
+#endif
         s = connect_wsmd();
         if (s != INVALID_SOCKET) { closesocket(s); return true; }
     }
@@ -56,8 +108,13 @@ bool ensure_service() {
 std::string post(const std::string& path, const std::string& body) {
     SOCKET s = connect_wsmd();
     if (s == INVALID_SOCKET) return {};
+#ifdef _WIN32
     DWORD to = 60000;
     setsockopt(s, SOL_SOCKET, SO_RCVTIMEO, reinterpret_cast<const char*>(&to), sizeof(to));
+#else
+    timeval to{60, 0};
+    setsockopt(s, SOL_SOCKET, SO_RCVTIMEO, &to, sizeof(to));
+#endif
     std::string req = "POST " + path + " HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Type: text/plain\r\nContent-Length: " +
                       std::to_string(body.size()) + "\r\nConnection: close\r\n\r\n" + body;
     send(s, req.data(), static_cast<int>(req.size()), 0);
@@ -76,6 +133,7 @@ std::string json_field(const std::string& json, const std::string& key) {
     return e == std::string::npos ? std::string{} : json.substr(k, e - k);
 }
 
+#ifdef _WIN32
 void error_box(const std::wstring& msg) {
     MessageBoxW(nullptr, msg.c_str(), L"WSM", MB_OK | MB_ICONWARNING | MB_SETFOREGROUND);
 }
@@ -86,14 +144,38 @@ std::wstring widen(const std::string& s) {
     if (n > 0) MultiByteToWideChar(CP_UTF8, 0, s.c_str(), -1, w.data(), n);
     return w;
 }
+#else
+// stderr, and (a menu entry has no terminal) the desktop's message dialog: kdialog on KDE,
+// zenity elsewhere, else a notification. Waits until it is closed, like a message box.
+void error_box(const std::string& msg) {
+    std::cerr << "lsmlaunch: " << msg << "\n";
+    if (!have_display()) return;
+    std::vector<std::vector<std::string>> tools = {
+        {"zenity", "--warning", "--title=LSM", "--no-markup", "--text=" + msg},
+        {"kdialog", "--title", "LSM", "--sorry", msg},
+        {"notify-send", "--app-name=LSM", "--icon=dialog-warning", "LSM", msg},
+    };
+    if (wsm::get_env("XDG_CURRENT_DESKTOP").find("KDE") != std::string::npos) std::swap(tools[0], tools[1]);
+    for (const auto& args : tools) {
+        if (wsm::core::find_executable_in_path(args.front()).empty()) continue;
+        wsm::core::run_process(args);
+        return;
+    }
+}
+#endif
 
 } // namespace
 
 std::string get(const std::string& path) {
     SOCKET s = connect_wsmd();
     if (s == INVALID_SOCKET) return {};
+#ifdef _WIN32
     DWORD to = 10000;
     setsockopt(s, SOL_SOCKET, SO_RCVTIMEO, reinterpret_cast<const char*>(&to), sizeof(to));
+#else
+    timeval to{10, 0};
+    setsockopt(s, SOL_SOCKET, SO_RCVTIMEO, &to, sizeof(to));
+#endif
     std::string req = "GET " + path + " HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n";
     send(s, req.data(), static_cast<int>(req.size()), 0);
     std::string resp; char buf[4096]; int n;
@@ -108,6 +190,77 @@ int json_int(const std::string& json, const std::string& key) {
     return k == std::string::npos ? 0 : std::atoi(json.c_str() + k + key.size() + 3);
 }
 
+#ifndef _WIN32
+// The install's progress in a zenity --progress window fed on its stdin (the counterpart of the
+// task dialog), or on stdout without one. Closing the window only stops watching: the service
+// goes on and opens the app when it is installed.
+int install(const std::string& file) {
+    const std::string name = std::filesystem::path(file).filename().string();
+    std::string r = post("/api/apps/install", file);
+    if (r.empty()) { error_box("LSM's service didn't respond."); return 1; }
+    if (r.find("\"ok\":false") != std::string::npos) { error_box(json_field(r, "error")); return 1; }
+
+    wsm::core::ChildProcess progress;
+    bool shown = false;
+    if (have_display() && !wsm::core::find_executable_in_path("zenity").empty()) {
+        wsm::core::SpawnOptions options;
+        options.stdin_pipe = true;
+        shown = progress.spawn({"zenity", "--progress", "--title=LSM", "--auto-close", "--percentage=0", "--no-markup",
+                                "--text=Installing " + name + "\nYou can close this window. The app opens when it's ready."},
+                               options);
+    }
+    std::string result;
+    for (int i = 0; i < 3600 && result.empty(); ++i) {
+        std::string st = get("/api/apps/install/status");
+        if (!st.empty()) {
+            const int percent = json_int(st, "percent");
+            const std::string stage = json_field(st, "stage");
+            if (shown) progress.write(std::to_string(percent < 100 ? percent : 99) + "\n# Installing " + name + ": " + stage + "\n");
+            else std::cout << percent << "% " << stage << std::endl;
+            if (st.find("\"done\":true") != std::string::npos) result = st;
+        }
+        if (shown && !progress.running()) break;
+        if (result.empty()) wsm::sleep_ms(1000);
+    }
+    if (shown) {
+        progress.write("100\n");
+        progress.close_stdin();
+        if (!progress.wait(2000)) { progress.kill(SIGTERM); progress.wait(); }
+    }
+    if (!result.empty() && result.find("\"ok\":false") != std::string::npos) {
+        error_box(json_field(result, "error"));
+        return 1;
+    }
+    return 0;
+}
+
+int main(int argc, char** argv) {
+    signal(SIGPIPE, SIG_IGN);   // the service closing a connection early must not end us
+    if (argc < 2) { error_box("This menu entry doesn't name an app. Remove it and add the app again in LSM."); return 2; }
+    const std::string arg = argv[1];
+    if (arg == "--background") {
+        ensure_service();
+        return 0;
+    }
+    if (arg == "--install" || arg == "open") {
+        if (argc < 3) return 2;
+        if (!ensure_service()) { error_box("LSM's service couldn't start."); return 1; }
+        std::error_code ec;
+        const auto file = std::filesystem::absolute(argv[2], ec);   // the service has another cwd
+        return install(ec ? std::string(argv[2]) : file.string());
+    }
+
+    if (!ensure_service()) { error_box("The macOS runtime couldn't start. Open LSM to see what's wrong."); return 1; }
+    std::string r = post("/api/apps/launch", arg);
+    if (r.empty()) { error_box("The macOS runtime didn't respond. Open LSM to see what's wrong."); return 1; }
+    if (r.find("\"ok\":false") != std::string::npos) {
+        std::string e = json_field(r, "error");
+        error_box(e.empty() ? "The app couldn't be opened." : e);
+        return 1;
+    }
+    return 0;
+}
+#else
 std::string utf8(const std::wstring& w) {
     int n = WideCharToMultiByte(CP_UTF8, 0, w.c_str(), -1, nullptr, 0, nullptr, nullptr);
     std::string s(n > 0 ? n - 1 : 0, '\0');
@@ -209,3 +362,4 @@ int WINAPI wWinMain(HINSTANCE, HINSTANCE, PWSTR, int) {
     }
     return 0;
 }
+#endif

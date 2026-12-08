@@ -1,6 +1,8 @@
 #include "wsm/runtime_storage.hpp"
+#ifdef _WIN32
 #include <windows.h>
 #include <winioctl.h>
+#endif
 #include <fstream>
 #include <vector>
 #include <cstring>
@@ -10,6 +12,7 @@
 namespace wsm::runtime {
 namespace fs = std::filesystem;
 namespace {
+#ifdef _WIN32
 bool junction(const fs::path& link, const fs::path& target) {
     const std::wstring substitute = L"\\??\\" + fs::absolute(target).wstring();
     const std::wstring print = fs::absolute(target).wstring();
@@ -45,27 +48,62 @@ std::wstring folded(const fs::path& path) {
     std::transform(value.begin(), value.end(), value.begin(), [](wchar_t c) { return static_cast<wchar_t>(std::towlower(c)); });
     return value;
 }
+#else
+// A junction's counterpart: the empty folder is replaced by a symbolic link to the target.
+bool junction(const fs::path& link, const fs::path& target) {
+    std::error_code ec;
+    if (!fs::remove(link, ec) || ec) return false;
+    fs::create_directory_symlink(fs::absolute(target), link, ec);
+    return !ec;
+}
+bool empty_plain_directory(const fs::path& path) {
+    std::error_code ec;
+    const auto status = fs::symlink_status(path, ec);
+    return !fs::exists(status) ||
+        (!fs::is_symlink(status) && fs::is_directory(status) && fs::is_empty(path));
+}
+// Linux file names are case-sensitive: only normalised, never folded.
+std::string folded(const fs::path& path) {
+    return fs::absolute(path).lexically_normal().string();
+}
+#endif
 }
 
 fs::path runtime_storage_path(const fs::path& root) {
     std::ifstream f(root / "runtime/config/storage-path.txt", std::ios::binary);
     std::string value; std::getline(f, value);
+#ifdef _WIN32
     return value.empty() ? root / "runtime/reims-ctl" : fs::u8path(value);
+#else
+    return value.empty() ? root / "runtime/reims-ctl" : fs::path(value);   // narrow paths are UTF-8 here
+#endif
 }
 
 bool select_runtime_storage(const fs::path& root, const fs::path& destination, std::string& error) {
     std::vector<fs::path> created_links;
     try {
         auto target = fs::absolute(destination).lexically_normal();
+#ifdef _WIN32
         if (!target.has_root_name() || target.native().rfind(L"\\\\", 0) == 0 || target == target.root_path()) {
             error = "Choose a folder on a local drive, rather than a drive root or network share."; return false;
         }
+#else
+        if (target == target.root_path()) {
+            error = "Choose a folder rather than the root of the file system."; return false;
+        }
+#endif
         const fs::path sources[] = {root / "runtime/reims-ctl/vms", root / "runtime/reims-ctl/installers", root / "cache/tmp"};
         for (const auto& source : sources) {
             const auto source_name = folded(source), target_name = folded(target);
+#ifdef _WIN32
             if (target_name == source_name || target_name.rfind(source_name + L"\\", 0) == 0) {
                 error = "Choose a folder outside WSM's current runtime and temporary folders."; return false;
             }
+#else
+            if (target_name == source_name || target_name.rfind(source_name + "/", 0) == 0) {
+                error = "Choose a folder outside LSM's current runtime and temporary folders."; return false;
+            }
+#endif
             if (!empty_plain_directory(source)) {
                 error = "Choose the storage location before downloading or creating a runtime. Existing runtime files have been kept."; return false;
             }
@@ -90,8 +128,14 @@ bool select_runtime_storage(const fs::path& root, const fs::path& destination, s
         return true;
     } catch (...) {
         // Remove only the junction itself; never traverse or remove its destination.
+#ifdef _WIN32
         for (const auto& link : created_links) RemoveDirectoryW(link.c_str());
         error = "WSM could not use this folder. Choose a writable local folder on another drive. Existing runtime files have been kept.";
+#else
+        std::error_code ec;   // fs::remove deletes a symbolic link itself, never what it points at
+        for (const auto& link : created_links) fs::remove(link, ec);
+        error = "LSM could not use this folder. Choose a writable local folder on another drive. Existing runtime files have been kept.";
+#endif
         return false;
     }
 }

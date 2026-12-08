@@ -1,23 +1,33 @@
 #include "wsm/shell_integration.hpp"
 
+#ifdef _WIN32
 #include <windows.h>
 #include <shlobj.h>
 #include <objbase.h>
 #include <wrl/client.h>
 #include <propkey.h>
 #include <propvarutil.h>
+#else
+#include "wsm/paths.hpp"
+#include "wsm/posix_process.hpp"
+#include <cctype>
+#include <sstream>
+#endif
 
 #include <cstdint>
 #include <cstring>
 #include <filesystem>
 #include <fstream>
+#include <iterator>
 #include <thread>
 #include <vector>
 
+#ifdef _WIN32
 #pragma comment(lib, "ole32.lib")
 #pragma comment(lib, "shell32.lib")
 #pragma comment(lib, "advapi32.lib")
 #pragma comment(lib, "propsys.lib")
+#endif
 
 namespace wsm::runtime {
 
@@ -30,6 +40,7 @@ uint32_t read_be32(const uint8_t* p) noexcept {
            static_cast<uint32_t>(p[3]);
 }
 
+#ifdef _WIN32
 std::wstring utf8_to_wide(const std::string& s) {
     if (s.empty()) return {};
     int len = MultiByteToWideChar(CP_UTF8, 0, s.c_str(), static_cast<int>(s.size()), nullptr, 0);
@@ -59,6 +70,7 @@ bool set_hkcu_string(const std::string& subkey, const std::string& val_name, con
     RegCloseKey(hKey);
     return rc == ERROR_SUCCESS;
 }
+#endif
 
 } // namespace
 
@@ -120,6 +132,7 @@ bool convert_icns_to_ico(const std::string& icns_path, const std::string& ico_ou
     return out.good();
 }
 
+#ifdef _WIN32
 namespace {
 
 std::wstring launcher_exe_path() {
@@ -277,5 +290,268 @@ bool register_windows_shell_associations(const std::string& wsm_exe_path, std::s
     SHChangeNotify(SHCNE_ASSOCCHANGED, SHCNF_IDLIST, nullptr, nullptr);
     return true;
 }
+
+#else
+
+// Linux: each Mac app gets a desktop entry (the Start menu's counterpart, which also gives the
+// app launcher, dock and taskbar its name and icon) in $XDG_DATA_HOME/applications, and its icon
+// in the user's hicolor theme. Every file is named lsm-<bundle id>, so it never collides with
+// another app's.
+
+namespace {
+
+namespace fs = std::filesystem;
+
+const int kIconSizes[] = {16, 22, 24, 32, 48, 64, 96, 128, 256, 512};   // hicolor's usual folders
+constexpr const char* kInstallerEntry = "lsm-installer.desktop";
+
+// Bundle identifiers are reverse-DNS names; anything else can't become a file name safely.
+bool safe_bundle_id(const std::string& id) {
+    // Starting with a letter or digit: never "." (hidden files) or "-" (an option to lsmlaunch).
+    if (id.empty() || id.size() > 200 || !std::isalnum(static_cast<unsigned char>(id[0]))) return false;
+    for (unsigned char c : id)
+        if (!std::isalnum(c) && c != '.' && c != '-' && c != '_') return false;
+    return true;
+}
+
+bool has_control_chars(const std::string& s) {
+    for (unsigned char c : s) if (c < 0x20 || c == 0x7f) return true;
+    return false;
+}
+
+// A Desktop Entry string value: one line of UTF-8 with backslashes escaped. Control characters
+// become spaces, so an app's name can never start another key or group; invalid UTF-8 becomes '?'.
+std::string entry_string(const std::string& s) {
+    std::string o;
+    for (size_t i = 0; i < s.size();) {
+        const unsigned char c = static_cast<unsigned char>(s[i]);
+        size_t len = c < 0x80 ? 1 : (c & 0xE0) == 0xC0 ? 2 : (c & 0xF0) == 0xE0 ? 3 : (c & 0xF8) == 0xF0 ? 4 : 0;
+        bool ok = len && i + len <= s.size() && !(len == 2 && c < 0xC2);
+        for (size_t k = 1; ok && k < len; ++k) ok = (static_cast<unsigned char>(s[i + k]) & 0xC0) == 0x80;
+        if (!ok) { o += '?'; ++i; continue; }
+        if (c == '\\') o += "\\\\";
+        else if (c < 0x20 || c == 0x7f) o += ' ';
+        else o.append(s, i, len);
+        i += len;
+    }
+    return o;
+}
+
+// One Exec= argument: double-quoted, with ", `, $ and \ backslash-escaped and % doubled, as the
+// spec's "The Exec key" says. The line is a string value too, so entry_string() runs over it after.
+std::string exec_arg(const std::string& a) {
+    std::string o = "\"";
+    for (char c : a) {
+        if (c == '"' || c == '`' || c == '$' || c == '\\') o += '\\';
+        if (c == '%') o += '%';
+        o += c;
+    }
+    return o + "\"";
+}
+
+std::string launcher_path() {
+    return (fs::path(wsm::core::current_exe_path()).parent_path() / "lsmlaunch").string();
+}
+
+std::string read_file(const fs::path& p) {
+    std::ifstream f(p, std::ios::binary);
+    return std::string((std::istreambuf_iterator<char>(f)), std::istreambuf_iterator<char>());
+}
+
+// Written next to the target and renamed over it, so menus watching the folder never read half.
+bool write_file(const fs::path& p, const std::string& data) {
+    std::error_code ec;
+    fs::create_directories(p.parent_path(), ec);
+    const fs::path tmp = p.string() + ".tmp";
+    {
+        std::ofstream f(tmp, std::ios::binary | std::ios::trunc);
+        f << data;
+        if (!f.flush()) { fs::remove(tmp, ec); return false; }
+    }
+    fs::rename(tmp, p, ec);
+    if (ec) fs::remove(tmp, ec);
+    return !ec;
+}
+
+// Never overwrite or remove an entry belonging to another application.
+bool is_our_entry(const fs::path& entry, const std::string& marker) {
+    std::istringstream in(read_file(entry));
+    for (std::string line; std::getline(in, line);) if (line == marker) return true;
+    return false;
+}
+
+bool entry_available(const fs::path& entry, const std::string& marker) {
+    std::error_code ec;
+    const bool exists = fs::exists(entry, ec);
+    return !ec && (!exists || is_our_entry(entry, marker));
+}
+
+uint32_t png_side(const std::string& png) {   // the IHDR width; 0 when it isn't a PNG
+    static const char sig[8] = {'\x89', 'P', 'N', 'G', '\r', '\n', '\x1a', '\n'};
+    if (png.size() < 24 || png.compare(0, 8, sig, 8) != 0) return 0;
+    return read_be32(reinterpret_cast<const uint8_t*>(png.data()) + 16);
+}
+
+// The app icon as PNG: the largest PNG inside the PNG-in-ICO that convert_icns_to_ico and the app
+// installer write, or the .png kept next to it. An .ico of bitmaps only would need a decoder, so
+// that app keeps a generic icon.
+std::string icon_png(const std::string& ico_path) {
+    if (ico_path.empty()) return {};
+    const std::string ico = read_file(ico_path);
+    std::string best;
+    if (png_side(ico)) best = ico;   // already a PNG
+    const auto* d = reinterpret_cast<const uint8_t*>(ico.data());
+    if (best.empty() && ico.size() >= 6 && d[0] == 0 && d[1] == 0 && d[2] == 1 && d[3] == 0) {
+        const size_t count = d[4] | (d[5] << 8);
+        for (size_t i = 0; i < count && 6 + (i + 1) * 16 <= ico.size(); ++i) {
+            const uint8_t* e = d + 6 + i * 16;
+            const size_t size = e[8] | (e[9] << 8) | (e[10] << 16) | (static_cast<size_t>(e[11]) << 24);
+            const size_t offset = e[12] | (e[13] << 8) | (e[14] << 16) | (static_cast<size_t>(e[15]) << 24);
+            if (offset > ico.size() || size > ico.size() - offset) continue;
+            std::string png = ico.substr(offset, size);
+            if (png_side(png) > png_side(best)) best = std::move(png);
+        }
+    }
+    if (best.empty()) {
+        fs::path sibling = ico_path;
+        sibling.replace_extension(".png");
+        std::error_code ec;
+        if (sibling != fs::path(ico_path) && fs::is_regular_file(sibling, ec)) {
+            std::string png = read_file(sibling);
+            if (png_side(png)) best = std::move(png);
+        }
+    }
+    return best;
+}
+
+void remove_icons(const fs::path& data_home, const std::string& name) {
+    std::error_code ec;
+    for (int size : kIconSizes)
+        fs::remove(data_home / "icons" / "hicolor" / (std::to_string(size) + "x" + std::to_string(size)) / "apps" / (name + ".png"), ec);
+}
+
+// Installs the icon as <name>.png in the hicolor folder of its size (the nearest smaller one
+// for odd sizes; desktops scale it). False keeps a generic icon.
+bool install_icon(const fs::path& data_home, const std::string& name, const std::string& ico_path) {
+    const std::string png = icon_png(ico_path);
+    const uint32_t side = png_side(png);
+    if (!side) return false;
+    int size = kIconSizes[0];
+    for (int s : kIconSizes) if (static_cast<uint32_t>(s) <= side) size = s;
+    remove_icons(data_home, name);   // an earlier icon of another size
+    const std::string dir = std::to_string(size) + "x" + std::to_string(size);
+    return write_file(data_home / "icons" / "hicolor" / dir / "apps" / (name + ".png"), png);
+}
+
+void run_if_present(const std::vector<std::string>& args) {
+    if (wsm::core::find_executable_in_path(args[0]).empty()) return;
+    wsm::core::run_process(args, nullptr, 20000);   // a stale cache is all a failure costs
+}
+
+// What SHChangeNotify does for Explorer: menus and docks see new entries and icons at once.
+void refresh_desktop_caches(const fs::path& data_home) {
+    std::error_code ec;
+    if (fs::is_directory(data_home / "applications", ec))
+        run_if_present({"update-desktop-database", (data_home / "applications").string()});
+    if (fs::is_directory(data_home / "icons" / "hicolor", ec))
+        run_if_present({"gtk-update-icon-cache", "-f", "-t", (data_home / "icons" / "hicolor").string()});
+}
+
+// The person's own default for a MIME type, from mimeapps.list's [Default Applications].
+std::string user_default_app(const std::string& mime) {
+    std::istringstream in(read_file(wsm::core::xdg_config_home() / "mimeapps.list"));
+    bool defaults = false;
+    for (std::string line; std::getline(in, line);) {
+        if (!line.empty() && line.back() == '\r') line.pop_back();
+        if (!line.empty() && line[0] == '[') defaults = line == "[Default Applications]";
+        else if (defaults && line.rfind(mime + "=", 0) == 0) return line.substr(mime.size() + 1);
+    }
+    return {};
+}
+
+} // namespace
+
+bool create_app_start_menu_shortcut(const std::string& app_name,
+                                    const std::string& bundle_id,
+                                    const std::string& ico_path,
+                                    std::string& out_lnk_path) {
+    if (!safe_bundle_id(bundle_id)) return false;
+    const std::string launcher = launcher_path();
+    if (has_control_chars(launcher)) return false;
+    const fs::path data_home = wsm::core::xdg_data_home();
+    const std::string name = "lsm-" + bundle_id;
+    const fs::path entry = data_home / "applications" / (name + ".desktop");
+    const std::string marker = "X-LSM-Bundle=" + bundle_id;
+    if (!entry_available(entry, marker)) return false;
+
+    const bool icon = install_icon(data_home, name, ico_path);
+    std::ostringstream o;
+    o << "[Desktop Entry]\n"
+      << "Type=Application\n"
+      << "Version=1.5\n"
+      << "Name=" << entry_string(app_name.empty() ? "Mac app" : app_name) << "\n"
+      << "Comment=Mac app (LSM)\n"
+      << "Exec=" << entry_string(exec_arg(launcher) + " " + exec_arg(bundle_id)) << "\n"
+      << "Icon=" << (icon ? name : "application-x-executable") << "\n"
+      << "Terminal=false\n"
+      << "Categories=Utility;\n"
+      // The compositor gives the app's windows this WM_CLASS, so they group under this entry.
+      << "StartupWMClass=WSM.App." << bundle_id << "\n"
+      << marker << "\n";
+    const bool ok = write_file(entry, o.str());
+    if (ok) out_lnk_path = entry.string();
+    refresh_desktop_caches(data_home);
+    return ok;
+}
+
+void remove_app_shortcuts(const std::string& app_name, const std::string& bundle_id) {
+    if (!safe_bundle_id(bundle_id)) return;
+    const fs::path data_home = wsm::core::xdg_data_home();
+    const std::string name = "lsm-" + bundle_id;
+    const fs::path entry = data_home / "applications" / (name + ".desktop");
+    std::error_code ec;
+    if (fs::exists(entry, ec) && is_our_entry(entry, "X-LSM-Bundle=" + bundle_id)) {
+        fs::remove(entry, ec);
+        remove_icons(data_home, name);
+    }
+    refresh_desktop_caches(data_home);
+}
+
+// Linux counterpart of the HKCU classes: one hidden entry that opens .dmg and .pkg files with
+// `<launcher> --install <file>`, made their default unless the person already chose another app
+// for them (as Explorer's own choice outranks HKCU\Software\Classes). .app bundles are folders on
+// Linux; claiming inode/directory would take over every folder, so they are left out.
+bool register_windows_shell_associations(const std::string& wsm_exe_path, std::string& err) {
+    if (wsm_exe_path.empty() || has_control_chars(wsm_exe_path)) { err = "Bad launcher path for file associations"; return false; }
+    const char* mimes[] = {"application/x-apple-diskimage", "application/x-xar"};   // .dmg, .pkg
+    const fs::path data_home = wsm::core::xdg_data_home();
+    const fs::path entry = data_home / "applications" / kInstallerEntry;
+    std::ostringstream o;
+    o << "[Desktop Entry]\n"
+      << "Type=Application\n"
+      << "Version=1.5\n"
+      << "Name=LSM Mac App Installer\n"
+      << "Comment=Install macOS disk images and packages in LSM\n"
+      << "Exec=" << entry_string(exec_arg(wsm_exe_path) + " --install %f") << "\n"
+      << "Icon=system-software-install\n"
+      << "Terminal=false\n"
+      << "NoDisplay=true\n"
+      << "MimeType=" << mimes[0] << ";" << mimes[1] << ";\n"
+      << "X-LSM-Installer=true\n";
+    if (!entry_available(entry, "X-LSM-Installer=true") || !write_file(entry, o.str())) {
+        err = "Failed to write " + entry.string();
+        return false;
+    }
+    refresh_desktop_caches(data_home);
+    std::error_code ec;
+    fs::create_directories(wsm::core::xdg_config_home(), ec);   // xdg-mime won't create it
+    for (const char* mime : mimes) {
+        const std::string current = user_default_app(mime);
+        if (current.empty()) run_if_present({"xdg-mime", "default", kInstallerEntry, mime});
+    }
+    return true;
+}
+
+#endif
 
 } // namespace wsm::runtime

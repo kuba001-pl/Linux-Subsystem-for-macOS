@@ -1,10 +1,19 @@
+#include "wsm/host_os.hpp"
 #include "wsm/updater.hpp"
 #include "wsm/version.hpp"
 
+#ifdef _WIN32
 #include <windows.h>
 #include <winhttp.h>
 #include <bcrypt.h>
+#else
+#include "wsm/paths.hpp"
+#include "wsm/posix_process.hpp"
+#include <curl/curl.h>
+#include <thread>
+#endif
 
+#include <algorithm>
 #include <chrono>
 #include <cstdio>
 #include <filesystem>
@@ -17,14 +26,24 @@ namespace fs = std::filesystem;
 namespace wsm::runtime {
 namespace {
 
+#ifdef _WIN32
 constexpr const wchar_t* kHost = L"api.github.com";
 constexpr const wchar_t* kLatestPath = L"/repos/mxhm11cr/WSM/releases/latest";
+#else
+constexpr const char* kHost = "api.github.com";
+// LSM's own releases: WSM's are Windows installers.
+constexpr const char* kLatestPath = "/repos/kuba001-pl/Linux-Subsystem-for-macOS/releases/latest";
+// Where a person gets the newest release; LSM itself never downloads or runs it.
+constexpr const char* kReleasePage = "https://github.com/kuba001-pl/Linux-Subsystem-for-macOS/releases/latest";
+constexpr const char* kTarballPrefix = "https://api.github.com/repos/kuba001-pl/Linux-Subsystem-for-macOS/tarball/";
+#endif
 constexpr const char* kWingetId = "mxhm11cr.WSM";
 
 int64_t unix_now() {
     return std::chrono::duration_cast<std::chrono::seconds>(std::chrono::system_clock::now().time_since_epoch()).count();
 }
 
+#ifdef _WIN32
 std::wstring widen(const std::string& s) {
     if (s.empty()) return {};
     int n = MultiByteToWideChar(CP_UTF8, 0, s.data(), static_cast<int>(s.size()), nullptr, 0);
@@ -32,6 +51,7 @@ std::wstring widen(const std::string& s) {
     if (n > 0) MultiByteToWideChar(CP_UTF8, 0, s.data(), static_cast<int>(s.size()), w.data(), n);
     return w;
 }
+#endif
 
 std::string jesc(const std::string& s) {
     std::string o;
@@ -42,6 +62,7 @@ std::string jesc(const std::string& s) {
     return o;
 }
 
+#ifdef _WIN32
 // HTTPS GET with redirects (release assets redirect to GitHub's object storage). Writes the
 // body to `file` when given, else returns it in `body`. Only https URLs are followed.
 bool https_get(const std::wstring& url, std::string* body, const std::wstring& file, uint64_t max_bytes, std::string& error) {
@@ -99,6 +120,63 @@ bool https_get(const std::wstring& url, std::string* body, const std::wstring& f
     WinHttpCloseHandle(session);
     return ok;
 }
+#else
+// HTTPS GET with redirects through libcurl, into `body` (Linux downloads nothing else). Only
+// https URLs are followed.
+bool https_get(const std::string& url, std::string& body, uint64_t max_bytes, std::string& error) {
+    if (url.rfind("https://", 0) != 0) { error = "Bad update address."; return false; }
+    static std::once_flag init;
+    std::call_once(init, [] { curl_global_init(CURL_GLOBAL_DEFAULT); });
+    CURL* curl = curl_easy_init();
+    if (!curl) { error = "LSM's HTTP client isn't available."; return false; }
+    struct Sink { CURL* curl; std::string* body; uint64_t max; bool too_big; } sink{curl, &body, max_bytes, false};
+    auto write = +[](char* p, size_t size, size_t n, void* user) -> size_t {
+        auto* k = static_cast<Sink*>(user);
+        long status = 0;
+        curl_easy_getinfo(k->curl, CURLINFO_RESPONSE_CODE, &status);
+        if (status != 200) return size * n;   // a redirect's or an error's body
+        if (k->body->size() + size * n > k->max) { k->too_big = true; return 0; }
+        k->body->append(p, size * n);
+        return size * n;
+    };
+    curl_slist* headers = curl_slist_append(nullptr, "Accept: application/vnd.github+json, application/octet-stream");
+    curl_easy_setopt(curl, CURLOPT_URL, url.c_str());
+    curl_easy_setopt(curl, CURLOPT_HTTPHEADER, headers);
+    curl_easy_setopt(curl, CURLOPT_USERAGENT, "LSM-Updater");   // GitHub's API refuses requests without one
+    curl_easy_setopt(curl, CURLOPT_FOLLOWLOCATION, 1L);
+    curl_easy_setopt(curl, CURLOPT_MAXREDIRS, 10L);
+#if LIBCURL_VERSION_NUM >= 0x075500
+    curl_easy_setopt(curl, CURLOPT_PROTOCOLS_STR, "https");
+    curl_easy_setopt(curl, CURLOPT_REDIR_PROTOCOLS_STR, "https");
+#else
+    curl_easy_setopt(curl, CURLOPT_PROTOCOLS, static_cast<long>(CURLPROTO_HTTPS));
+    curl_easy_setopt(curl, CURLOPT_REDIR_PROTOCOLS, static_cast<long>(CURLPROTO_HTTPS));
+#endif
+    curl_easy_setopt(curl, CURLOPT_NOSIGNAL, 1L);               // called from a worker thread
+    curl_easy_setopt(curl, CURLOPT_CONNECTTIMEOUT_MS, 15000L);  // the WinHTTP timeouts, roughly
+    curl_easy_setopt(curl, CURLOPT_LOW_SPEED_LIMIT, 1L);
+    curl_easy_setopt(curl, CURLOPT_LOW_SPEED_TIME, 60L);
+    curl_easy_setopt(curl, CURLOPT_WRITEFUNCTION, write);
+    curl_easy_setopt(curl, CURLOPT_WRITEDATA, &sink);
+    const CURLcode rc = curl_easy_perform(curl);
+    long status = 0;
+    curl_easy_getinfo(curl, CURLINFO_RESPONSE_CODE, &status);
+    curl_slist_free_all(headers);
+    curl_easy_cleanup(curl);
+    if (sink.too_big) { error = "The update is larger than expected."; return false; }
+    if (rc == CURLE_COULDNT_RESOLVE_HOST || rc == CURLE_COULDNT_CONNECT || rc == CURLE_OPERATION_TIMEDOUT ||
+        rc == CURLE_COULDNT_RESOLVE_PROXY || rc == CURLE_SSL_CONNECT_ERROR || rc == CURLE_PEER_FAILED_VERIFICATION) {
+        error = "LSM couldn't reach GitHub. Check the internet connection.";
+        return false;
+    }
+    if (rc != CURLE_OK) { error = "The download was interrupted."; return false; }
+    if (status != 200) {
+        error = status == 404 ? "No LSM release was found." : "GitHub answered with HTTP " + std::to_string(status) + ".";
+        return false;
+    }
+    return true;
+}
+#endif
 
 std::string json_string_after(const std::string& json, const std::string& key, size_t from = 0, size_t* at = nullptr) {
     const std::string k = "\"" + key + "\"";
@@ -114,6 +192,7 @@ std::string json_string_after(const std::string& json, const std::string& key, s
     return json.substr(p + 1, e - p - 1);
 }
 
+#ifdef _WIN32
 bool sha256_file(const fs::path& file, std::string& hex) {
     BCRYPT_ALG_HANDLE alg = nullptr;
     BCRYPT_HASH_HANDLE hash = nullptr;
@@ -185,6 +264,7 @@ std::wstring system_cmd() {
     GetSystemDirectoryW(dir, MAX_PATH);
     return std::wstring(dir) + L"\\cmd.exe";
 }
+#endif
 
 } // namespace
 
@@ -210,8 +290,8 @@ int compare_versions(const std::string& a, const std::string& b) {
 Updater::Updater(std::string wsm_root) : root_(std::move(wsm_root)) {
     st_.current = kWsmVersion;
     std::error_code ec;
-    st_.automatic = fs::exists(root_ + "\\runtime\\config\\auto-update", ec);
-    std::ifstream last(root_ + "\\runtime\\config\\update-checked");
+    st_.automatic = fs::exists(root_ + wsm::host_path("\\runtime\\config\\auto-update"), ec);
+    std::ifstream last(root_ + wsm::host_path("\\runtime\\config\\update-checked"));
     last >> st_.checked_at;
 }
 
@@ -237,17 +317,21 @@ std::string Updater::state_json() const {
 
 void Updater::set_automatic(bool on) {
     std::error_code ec;
-    const std::string marker = root_ + "\\runtime\\config\\auto-update";
-    if (on) { fs::create_directories(root_ + "\\runtime\\config", ec); std::ofstream(marker) << "on\n"; }
+    const std::string marker = root_ + wsm::host_path("\\runtime\\config\\auto-update");
+    if (on) { fs::create_directories(root_ + wsm::host_path("\\runtime\\config"), ec); std::ofstream(marker) << "on\n"; }
     else fs::remove(marker, ec);
     std::lock_guard<std::mutex> l(mu_);
     st_.automatic = on;
 }
 
 bool Updater::detect_winget() const {
+#ifdef _WIN32
     std::string out;
     const int rc = run_capture(L"winget list --id " + widen(kWingetId) + L" -e --accept-source-agreements --disable-interactivity", out, 60000);
     return rc == 0 && out.find(kWingetId) != std::string::npos;
+#else
+    return false;   // winget is Windows' package manager
+#endif
 }
 
 void Updater::check_async() {
@@ -259,7 +343,11 @@ void Updater::check_async() {
 
 void Updater::check_now() {
     std::string body, error;
+#ifdef _WIN32
     const bool got = https_get(std::wstring(L"https://") + kHost + kLatestPath, &body, L"", 4u << 20, error);
+#else
+    const bool got = https_get(std::string("https://") + kHost + kLatestPath, body, 4u << 20, error);
+#endif
     UpdateState next;
     {
         std::lock_guard<std::mutex> l(mu_);
@@ -267,7 +355,7 @@ void Updater::check_now() {
     }
     next.checking = false;
     next.checked_at = unix_now();
-    std::ofstream(root_ + "\\runtime\\config\\update-checked") << next.checked_at << "\n";
+    std::ofstream(root_ + wsm::host_path("\\runtime\\config\\update-checked")) << next.checked_at << "\n";
     if (!got) {
         next.error = error;
     } else {
@@ -275,6 +363,7 @@ void Updater::check_now() {
         while (!tag.empty() && (tag[0] == 'v' || tag[0] == 'V')) tag.erase(0, 1);
         next.latest = tag;
         next.error.clear();
+#ifdef _WIN32
         // The Windows installer asset: WSM-Setup-<version>.exe.
         next.installer_url.clear(); next.installer_size = 0; next.installer_sha256.clear();
         for (size_t from = 0;;) {
@@ -296,6 +385,13 @@ void Updater::check_now() {
             if (digest_at < at && digest.rfind("sha256:", 0) == 0) next.installer_sha256 = digest.substr(7);
             break;
         }
+#else
+        // No Linux installer is published: the release's source archive stands for it. It is
+        // only reported, never downloaded (see install()); GitHub publishes no digest for it.
+        next.installer_url.clear(); next.installer_size = 0; next.installer_sha256.clear();
+        const std::string tarball = json_string_after(body, "tarball_url");
+        if (tarball.rfind(kTarballPrefix, 0) == 0) next.installer_url = tarball;
+#endif
         next.available = !tag.empty() && compare_versions(tag, next.current) > 0 && !next.installer_url.empty();
         if (next.available) next.winget = detect_winget();
     }
@@ -307,16 +403,25 @@ void Updater::tick(bool runtime_stopped) {
     UpdateState s = state();
     if (s.checking || s.installing) return;
     if (unix_now() - s.checked_at > 24 * 3600) { check_async(); return; }
+#ifdef _WIN32
     if (s.available && s.automatic && runtime_stopped) {
         std::string error;
         install(error);
     }
+#else
+    (void)runtime_stopped;   // Linux never installs an update by itself (see install())
+#endif
 }
 
 bool Updater::install(std::string& error) {
     UpdateState s = state();
+#ifdef _WIN32
     if (!s.available) { error = "WSM is up to date."; return false; }
+#else
+    if (!s.available) { error = "LSM is up to date."; return false; }
+#endif
     if (s.installing) { error = "The update is already being installed."; return false; }
+#ifdef _WIN32
     { std::lock_guard<std::mutex> l(mu_); st_.installing = true; st_.error.clear(); }
     wchar_t exe[MAX_PATH] = {};
     GetModuleFileNameW(nullptr, exe, MAX_PATH);
@@ -357,6 +462,26 @@ bool Updater::install(std::string& error) {
         return false;
     }
     return true;
+#else
+    // Linux: LSM never downloads or runs an installer. Updating means installing the new release
+    // the way LSM was installed, which is the person's own step: the release page opens in the
+    // browser. True when it opened, with what to do next in `error` (a hint then, not an error).
+    const std::string steps = "Quit LSM, then run scripts/install.sh from LSM " + s.latest +
+                              ". The macOS runtime, apps and settings stay.";
+    if (const std::string opener = wsm::core::find_executable_in_path("xdg-open"); !opener.empty()) {
+        wsm::core::SpawnOptions options;
+        options.owned = false;   // the browser outlives lsmd
+        wsm::core::ChildProcess browser;
+        if (browser.spawn({opener, kReleasePage}, options)) {
+            // Reaped off lsmd's request thread: xdg-open can take seconds (or stay, as the browser).
+            std::thread([b = std::move(browser)]() mutable { b.wait(); }).detach();
+            error = steps;
+            return true;
+        }
+    }
+    error = "Get LSM " + s.latest + " from " + kReleasePage + ". " + steps;
+    return false;
+#endif
 }
 
 } // namespace wsm::runtime

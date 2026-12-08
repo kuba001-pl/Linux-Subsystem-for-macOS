@@ -1,8 +1,14 @@
 #include "wsm/webdav_server.hpp"
 
+#ifdef _WIN32
 #include <winsock2.h>
 #include <ws2tcpip.h>
 #include <windows.h>
+#else
+#include "wsm/socket_compat.hpp"
+#include <pwd.h>
+#endif
+#include "wsm/host_os.hpp"   // after winsock2.h: it includes windows.h
 
 #include <algorithm>
 #include <cctype>
@@ -24,6 +30,7 @@ namespace {
 
 // ---------------------------------------------------------------- text helpers
 
+#ifdef _WIN32
 std::wstring widen(const std::string& s) {
     if (s.empty()) return {};
     int n = MultiByteToWideChar(CP_UTF8, 0, s.data(), static_cast<int>(s.size()), nullptr, 0);
@@ -39,6 +46,7 @@ std::string narrow(const std::wstring& w) {
     WideCharToMultiByte(CP_UTF8, 0, w.data(), static_cast<int>(w.size()), s.data(), n, nullptr, nullptr);
     return s;
 }
+#endif
 
 std::string lower(std::string s) {
     for (auto& c : s) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
@@ -85,7 +93,11 @@ std::string xml_escape(const std::string& s) {
 
 std::string http_date(std::time_t t) {
     std::tm g{};
+#ifdef _WIN32
     gmtime_s(&g, &t);
+#else
+    gmtime_r(&t, &g);
+#endif
     char b[64];
     std::strftime(b, sizeof(b), "%a, %d %b %Y %H:%M:%S GMT", &g);
     return b;
@@ -93,7 +105,11 @@ std::string http_date(std::time_t t) {
 
 std::string iso_date(std::time_t t) {
     std::tm g{};
+#ifdef _WIN32
     gmtime_s(&g, &t);
+#else
+    gmtime_r(&t, &g);
+#endif
     char b[64];
     std::strftime(b, sizeof(b), "%Y-%m-%dT%H:%M:%SZ", &g);
     return b;
@@ -111,6 +127,7 @@ bool is_mac_litter(const std::string& name) {
            name == ".Spotlight-V100" || name == ".Trashes" || name == ".fseventsd" || name == ".hidden";
 }
 
+#ifdef _WIN32
 // Windows files nobody can open, or that only confuse a Mac app.
 bool is_windows_system(const std::wstring& name) {
     static const wchar_t* skip[] = {L"$recycle.bin", L"system volume information", L"pagefile.sys", L"hiberfil.sys",
@@ -121,12 +138,18 @@ bool is_windows_system(const std::wstring& name) {
     for (auto* s : skip) if (l == s) return true;
     return false;
 }
+#endif
 
 // ---------------------------------------------------------------- socket helpers
 
 bool send_all(SOCKET s, const char* p, size_t n) {
     while (n) {
+#ifdef _WIN32
         int k = send(s, p, static_cast<int>(std::min<size_t>(n, 1 << 20)), 0);
+#else
+        // MSG_NOSIGNAL: a Mac that hangs up mid-file must not SIGPIPE the daemon.
+        ssize_t k = send(s, p, std::min<size_t>(n, 1 << 20), MSG_NOSIGNAL);
+#endif
         if (k <= 0) return false;
         p += k; n -= static_cast<size_t>(k);
     }
@@ -195,12 +218,66 @@ std::string response(int code, const char* reason, const std::string& body = {},
 // ---------------------------------------------------------------- path mapping
 
 // "/C/Users/x" (decoded, after the token) -> C:\Users\x. Empty path = the drive list.
+// Linux: "/Home/x" -> <shared folder>/x; the shared folders take the drives' place.
 struct Target {
     bool root = false;            // the list of drives
     bool litter = false;          // a macOS AppleDouble/.DS_Store name: accepted, never stored
     fs::path path;                // otherwise the Windows path
     std::vector<std::string> segs;
 };
+
+#ifndef _WIN32
+// The shared folders (one server per process): name -> canonical folder, set by start().
+std::vector<std::pair<std::string, fs::path>>& shares() { static std::vector<std::pair<std::string, fs::path>> v; return v; }
+std::mutex& shares_mu() { static std::mutex m; return m; }
+
+bool share_folder(const std::string& name, fs::path& folder) {
+    std::lock_guard<std::mutex> lk(shares_mu());
+    for (auto& [n, f] : shares()) if (n == name) { folder = f; return true; }
+    return false;
+}
+
+bool under(const fs::path& p, const fs::path& root) {
+    const fs::path rel = p.lexically_relative(root);
+    return !rel.empty() && *rel.begin() != "..";
+}
+
+// A share must not lead out of its folder through a symlink. (Windows shares whole drives, so a
+// junction there only reaches another shared drive.) Every existing link on the way is resolved;
+// a dangling one is refused, since a PUT through it would create its target wherever it points.
+// FIFOs, sockets and devices are refused too: opening a FIFO would hang the request. Only host
+// programs can make links here (WebDAV has no way to).
+bool inside_share(const fs::path& p, const fs::path& root) {
+    if (!under(p, root)) return false;
+    std::error_code ec;
+    fs::path q = root;
+    for (const auto& part : p.lexically_relative(root)) {
+        if (part == ".") continue;
+        q /= part;
+        const auto st = fs::symlink_status(q, ec);
+        if (!fs::exists(st)) break;   // a new name: nothing below it exists either
+        if (fs::is_symlink(st) && !fs::exists(q, ec)) return false;
+    }
+    const fs::path real = fs::weakly_canonical(p, ec);
+    if (ec || !under(real, root)) return false;
+    const auto st = fs::status(real, ec);
+    return !fs::exists(st) || fs::is_regular_file(st) || fs::is_directory(st);
+}
+
+// A listing's entry: plain files and folders pass at once, links and the rest are checked.
+bool entry_inside_share(const fs::directory_entry& e, const fs::path& root) {
+    std::error_code ec;
+    if (!e.is_symlink(ec) && !ec && (e.is_regular_file(ec) || e.is_directory(ec))) return true;
+    return inside_share(e.path(), root);
+}
+
+fs::path home_folder() {
+    std::string home = wsm::get_env("HOME");
+    if (home.empty())
+        if (const passwd* pw = getpwuid(getuid()); pw && pw->pw_dir) home = pw->pw_dir;
+    return home;
+}
+#endif
 
 bool map_path(const std::string& rel, Target& t) {
     std::vector<std::string> segs;
@@ -215,6 +292,7 @@ bool map_path(const std::string& rel, Target& t) {
     }
     t.segs = segs;
     if (segs.empty()) { t.root = true; return true; }
+#ifdef _WIN32
     if (segs[0].size() != 1 || !std::isalpha(static_cast<unsigned char>(segs[0][0]))) return false;
     std::wstring p = widen(std::string(1, static_cast<char>(std::toupper(static_cast<unsigned char>(segs[0][0])))) + ":\\");
     for (size_t i = 1; i < segs.size(); ++i) {
@@ -222,12 +300,21 @@ bool map_path(const std::string& rel, Target& t) {
         if (i + 1 < segs.size()) p += L"\\";
     }
     t.path = fs::path(p);
+#else
+    fs::path root;
+    if (!share_folder(segs[0], root)) return false;
+    fs::path p = root;
+    for (size_t i = 1; i < segs.size(); ++i) p /= segs[i];
+    if (!inside_share(p, root)) return false;
+    t.path = p;
+#endif
     t.litter = segs.size() > 1 && is_mac_litter(segs.back());
     return true;
 }
 
 std::vector<std::string> drives() {
     std::vector<std::string> d;
+#ifdef _WIN32
     DWORD mask = GetLogicalDrives();
     for (int i = 0; i < 26; ++i) {
         if (!(mask & (1u << i))) continue;
@@ -235,11 +322,19 @@ std::vector<std::string> drives() {
         UINT type = GetDriveTypeW(root);
         if (type == DRIVE_FIXED || type == DRIVE_REMOVABLE) d.push_back(std::string(1, static_cast<char>('A' + i)));
     }
+#else
+    std::lock_guard<std::mutex> lk(shares_mu());
+    for (auto& share : shares()) d.push_back(share.first);
+#endif
     return d;
 }
 
 std::string mime_of(const fs::path& p) {
+#ifdef _WIN32
     std::string e = lower(narrow(p.extension().wstring()));
+#else
+    std::string e = lower(p.extension().string());
+#endif
     static const std::map<std::string, std::string> m = {
         {".txt", "text/plain"}, {".html", "text/html"}, {".htm", "text/html"}, {".css", "text/css"},
         {".js", "text/javascript"}, {".json", "application/json"}, {".png", "image/png"}, {".jpg", "image/jpeg"},
@@ -293,12 +388,32 @@ WebDavServer::~WebDavServer() { stop(); }
 
 bool WebDavServer::start(std::string& err) {
     if (running_.load()) return true;
+#ifdef _WIN32
     WSADATA w{};
     WSAStartup(MAKEWORD(2, 2), &w);
     SOCKET s = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
     if (s == INVALID_SOCKET) { err = "socket"; return false; }
     BOOL excl = TRUE;
     setsockopt(s, SOL_SOCKET, SO_EXCLUSIVEADDRUSE, reinterpret_cast<const char*>(&excl), sizeof(excl));
+#else
+    {
+        std::error_code ec;
+        const fs::path folder = fs::canonical(share_folder_.empty() ? home_folder() : fs::path(share_folder_), ec);
+        if (ec || !fs::is_directory(folder, ec) || share_name_.empty() || share_name_.find('/') != std::string::npos) {
+            err = "the shared folder isn't available";
+            return false;
+        }
+        std::lock_guard<std::mutex> lk(shares_mu());
+        shares() = {{share_name_, folder}};
+    }
+    // CLOEXEC: helper programs started later must not inherit the share's sockets.
+    SOCKET s = socket(AF_INET, SOCK_STREAM | SOCK_CLOEXEC, IPPROTO_TCP);
+    if (s == INVALID_SOCKET) { err = "socket"; return false; }
+    // Linux never lets two listeners share a port; this only lets a restarted daemon bind while
+    // the last one's connections are in TIME_WAIT.
+    int reuse = 1;
+    setsockopt(s, SOL_SOCKET, SO_REUSEADDR, &reuse, sizeof(reuse));
+#endif
     sockaddr_in a{};
     a.sin_family = AF_INET;
     a.sin_port = htons(port_);
@@ -316,14 +431,21 @@ bool WebDavServer::start(std::string& err) {
 
 void WebDavServer::stop() {
     if (!running_.exchange(false)) return;
+#ifndef _WIN32
+    shutdown(static_cast<SOCKET>(listen_), SHUT_RDWR);   // closing alone doesn't wake accept() on Linux
+#endif
     closesocket(static_cast<SOCKET>(listen_));
     if (acceptor_.joinable()) acceptor_.join();
 }
 
 void WebDavServer::accept_loop() {
     while (running_.load()) {
+#ifdef _WIN32
         SOCKET c = accept(static_cast<SOCKET>(listen_), nullptr, nullptr);
-        if (c == INVALID_SOCKET) { if (!running_.load()) break; Sleep(50); continue; }
+#else
+        SOCKET c = accept4(static_cast<SOCKET>(listen_), nullptr, nullptr, SOCK_CLOEXEC);
+#endif
+        if (c == INVALID_SOCKET) { if (!running_.load()) break; wsm::sleep_ms(50); continue; }
         if (clients_.load() >= 32) { closesocket(c); continue; }
         clients_.fetch_add(1);
         std::thread([this, c] { serve(static_cast<uintptr_t>(c)); clients_.fetch_sub(1); }).detach();
@@ -332,8 +454,13 @@ void WebDavServer::accept_loop() {
 
 void WebDavServer::serve(uintptr_t sock) {
     SOCKET s = static_cast<SOCKET>(sock);
+#ifdef _WIN32
     DWORD to = 120000;
     setsockopt(s, SOL_SOCKET, SO_RCVTIMEO, reinterpret_cast<const char*>(&to), sizeof(to));
+#else
+    timeval to{120, 0};
+    setsockopt(s, SOL_SOCKET, SO_RCVTIMEO, &to, sizeof(to));
+#endif
     Conn c{s, {}};
     const std::string pre = "/" + token_;
 
@@ -389,7 +516,11 @@ void WebDavServer::serve(uintptr_t sock) {
         // drive. macOS writes one next to a file before opening it and reads it back; when that
         // read failed it reported the file itself as "no permission".
         if (t.litter) {
+#ifdef _WIN32
             const std::string key = lower(narrow(t.path.wstring()));
+#else
+            const std::string key = lower(t.path.string());
+#endif
             auto& store = litter_store();
             std::unique_lock<std::mutex> lk(litter_mu());
             auto it = store.find(key);
@@ -420,7 +551,11 @@ void WebDavServer::serve(uintptr_t sock) {
                     if (dest_target(r, token_, d) && d.litter) {
                         std::string v = it->second;
                         if (r.method == "MOVE") store.erase(it);
+#ifdef _WIN32
                         store[lower(narrow(d.path.wstring()))] = std::move(v);
+#else
+                        store[lower(d.path.string())] = std::move(v);
+#endif
                     }
                     out = response(201, "Created");
                 } else out = response(405, "Method Not Allowed");
@@ -444,6 +579,7 @@ void WebDavServer::serve(uintptr_t sock) {
                 bool children = is_dir && depth != "0";
                 std::string body = "<?xml version=\"1.0\" encoding=\"utf-8\"?><D:multistatus xmlns:D=\"DAV:\">";
                 if (t.root) {
+#ifdef _WIN32
                     body += prop_entry(pre + "/", "Windows", true, 0, std::time(nullptr));
                     if (children)
                         for (auto& d : drives()) {
@@ -452,24 +588,48 @@ void WebDavServer::serve(uintptr_t sock) {
                             body += prop_entry(pre + "/" + d + "/", d, true, 0, std::time(nullptr), fr.QuadPart,
                                                tot.QuadPart - fr.QuadPart, true);
                         }
+#else
+                    body += prop_entry(pre + "/", "Linux", true, 0, std::time(nullptr));
+                    if (children)
+                        for (auto& d : drives()) {
+                            fs::path folder;
+                            share_folder(d, folder);
+                            const fs::space_info sp = fs::space(folder, ec);
+                            body += prop_entry(pre + "/" + url_encode_segment(d) + "/", d, true, 0, std::time(nullptr),
+                                               ec ? 0 : sp.available, ec ? 0 : sp.capacity - sp.available, true);
+                        }
+#endif
                 } else {
                     std::string self_href = href + (is_dir ? "/" : "");
                     std::string name = t.segs.size() == 1 ? t.segs[0] : t.segs.back();
                     uint64_t sz = is_dir ? 0 : fs::file_size(t.path, ec);
                     std::time_t mt = to_time_t(fs::last_write_time(t.path, ec));
                     if (t.segs.size() == 1) {
+#ifdef _WIN32
                         ULARGE_INTEGER fr{}, tot{};
                         GetDiskFreeSpaceExW(t.path.wstring().c_str(), &fr, &tot, nullptr);
                         body += prop_entry(self_href, name, true, 0, mt, fr.QuadPart, tot.QuadPart - fr.QuadPart, true);
+#else
+                        std::error_code e2;
+                        const fs::space_info sp = fs::space(t.path, e2);
+                        body += prop_entry(self_href, name, true, 0, mt, e2 ? 0 : sp.available,
+                                           e2 ? 0 : sp.capacity - sp.available, true);
+#endif
                     } else {
                         body += prop_entry(self_href, name, is_dir, sz, mt, 0, 0, false, mime_of(t.path));
                     }
                     if (children) {
                         for (auto it = fs::directory_iterator(t.path, fs::directory_options::skip_permission_denied, ec);
                              !ec && it != fs::directory_iterator(); it.increment(ec)) {
+#ifdef _WIN32
                             std::wstring wn = it->path().filename().wstring();
                             if (is_windows_system(wn)) continue;
                             std::string n = narrow(wn);
+#else
+                            std::string n = it->path().filename().string();
+                            fs::path share_root;
+                            if (!share_folder(t.segs[0], share_root) || !entry_inside_share(*it, share_root)) continue;
+#endif
                             if (is_mac_litter(n)) continue;
                             std::error_code e2;
                             bool d = it->is_directory(e2);
@@ -490,7 +650,11 @@ void WebDavServer::serve(uintptr_t sock) {
             if (!exists) {
                 out = response(404, "Not Found");
             } else if (is_dir) {
+#ifdef _WIN32
                 out = response(200, "OK", "<html><body>WSM: Windows drives for macOS.</body></html>", "text/html");
+#else
+                out = response(200, "OK", "<html><body>LSM: Linux folders for macOS.</body></html>", "text/html");
+#endif
             } else {
                 uint64_t size = fs::file_size(t.path, ec);
                 uint64_t from = 0, to_ = size ? size - 1 : 0;
@@ -581,7 +745,14 @@ void WebDavServer::serve(uintptr_t sock) {
                     if (dest_existed) fs::remove_all(d.path, ec);
                     ec.clear();
                     if (r.method == "MOVE") fs::rename(t.path, d.path, ec);
+#ifdef _WIN32
                     else fs::copy(t.path, d.path, fs::copy_options::recursive | fs::copy_options::overwrite_existing, ec);
+#else
+                    // Links are copied as links: following one would copy what it points to
+                    // from outside the share into it.
+                    else fs::copy(t.path, d.path, fs::copy_options::recursive | fs::copy_options::overwrite_existing |
+                                  fs::copy_options::copy_symlinks, ec);
+#endif
                     out = ec ? response(409, "Conflict") : dest_existed ? response(204, "No Content") : response(201, "Created");
                 }
             }
@@ -594,8 +765,13 @@ void WebDavServer::serve(uintptr_t sock) {
             drain();
             // Locks are advisory only (one user, one Mac); macOS needs class 2 to mount read-write.
             char tok[64];
+#ifdef _WIN32
             snprintf(tok, sizeof(tok), "opaquelocktoken:wsm-%08lx-%08lx", static_cast<unsigned long>(GetTickCount()),
                      static_cast<unsigned long>(reinterpret_cast<uintptr_t>(&c) & 0xffffffff));
+#else
+            snprintf(tok, sizeof(tok), "opaquelocktoken:wsm-%08lx-%08lx", static_cast<unsigned long>(wsm::tick_ms() & 0xffffffff),
+                     static_cast<unsigned long>(reinterpret_cast<uintptr_t>(&c) & 0xffffffff));
+#endif
             std::string body = std::string("<?xml version=\"1.0\" encoding=\"utf-8\"?><D:prop xmlns:D=\"DAV:\"><D:lockdiscovery><D:activelock>") +
                                "<D:locktype><D:write/></D:locktype><D:lockscope><D:exclusive/></D:lockscope><D:depth>0</D:depth>" +
                                "<D:timeout>Second-3600</D:timeout><D:locktoken><D:href>" + tok + "</D:href></D:locktoken>" +
