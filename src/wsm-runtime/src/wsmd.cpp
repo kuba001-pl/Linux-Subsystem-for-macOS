@@ -2076,11 +2076,11 @@ int main() {
 #else
             std::string cmd =
                 "powershell.exe -NoProfile -Command \""
-                "$env:XDG_DATA_HOME='" + wsm_root + wsm::host_path("\\runtime'; $env:XDG_CACHE_HOME='") + wsm_root + wsm::host_path("\\cache'; ")
+                "$env:XDG_DATA_HOME='" + wsm_root + wsm::host_path("\\runtime'; $env:XDG_CACHE_HOME='") + wsm_root + wsm::host_path("\\cache'; ") +
                 "Get-Process -Name qemu-system-x86_64 -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue; "
                 "Start-Sleep -Milliseconds 400; "
-                "& '" + wsm_root + wsm::host_path("\\cache\\cargo\\bin\\reims-ctl.exe' delete wsm-default --yes 2>&1; ")
-                "$vmDir='" + wsm_root + wsm::host_path("\\runtime\\reims-ctl\\vms\\wsm-default'; ")
+                "& '" + wsm_root + wsm::host_path("\\cache\\cargo\\bin\\reims-ctl.exe' delete wsm-default --yes 2>&1; ") +
+                "$vmDir='" + wsm_root + wsm::host_path("\\runtime\\reims-ctl\\vms\\wsm-default'; ") +
                 "if (Test-Path $vmDir) { Remove-Item -Recurse -Force $vmDir }; "
                 "Write-Host 'Deleted wsm-default cleanly (cached installers preserved).'\"";
             bool ok = provision.start_command(cmd, "Stopping QEMU and removing wsm-default via reims-ctl delete...");

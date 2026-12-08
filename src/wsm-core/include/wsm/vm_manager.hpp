@@ -63,6 +63,7 @@ struct QemuCapabilities {
     bool runs = false;                  // answered `-device help`
     bool reims_gpu = false;             // has reims-graphics-pci
     std::string audio_driver = "none";  // pipewire, pa or alsa when installed
+    bool xhci_intr_mapping = false;     // qemu-xhci's conditional-intr-mapping (QEMU 9.1+)
 };
 QemuCapabilities probe_qemu_capabilities(const std::string& qemu_binary);
 #endif

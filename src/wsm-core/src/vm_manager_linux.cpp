@@ -79,6 +79,9 @@ QemuCapabilities probe_qemu_capabilities(const std::string& qemu_binary) {
         // Only reims' patched QEMU has the Metal-to-Vulkan GPU; distro QEMU does not.
         caps.reims_gpu = out.find("\"reims-graphics-pci\"") != std::string::npos;
     }
+    // macOS's xHCI driver needs it; older QEMU (Ubuntu 24.04's 8.2) doesn't have it and refuses it.
+    if (caps.runs && run_capture({qemu_binary, "-device", "qemu-xhci,help"}, out, 5000, true))
+        caps.xhci_intr_mapping = out.find("conditional-intr-mapping") != std::string::npos;
     // Distros package audio backends separately (Arch: qemu-audio-pipewire, qemu-audio-pa).
     // Asking for one that is not installed stops QEMU before it starts.
     if (caps.runs && run_capture({qemu_binary, "-audiodev", "help"}, out, 5000, true)) {
@@ -204,7 +207,9 @@ std::vector<std::string> VmManager::build_qemu_args(const VmConfig& cfg) const {
 
     // USB HID on explicit PCI slot 0x5
     args.push_back("-device");
-    args.push_back("qemu-xhci,id=xhci,addr=0x5,conditional-intr-mapping=on,p2=7,p3=7");
+    args.push_back(probe_qemu_capabilities(cfg.qemu_binary).xhci_intr_mapping
+                       ? "qemu-xhci,id=xhci,addr=0x5,conditional-intr-mapping=on,p2=7,p3=7"
+                       : "qemu-xhci,id=xhci,addr=0x5,p2=7,p3=7");
     args.push_back("-device");
     args.push_back("usb-kbd,bus=xhci.0");
     args.push_back("-device");
